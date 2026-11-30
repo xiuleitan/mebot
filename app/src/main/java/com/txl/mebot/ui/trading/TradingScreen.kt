@@ -2,7 +2,9 @@ package com.txl.mebot.ui.trading
 
 import android.content.ContextWrapper
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -28,11 +30,14 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -45,6 +50,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -53,14 +59,21 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -71,6 +84,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.txl.mebot.R
 import com.txl.mebot.data.local.TradingClosedPosition
 import com.txl.mebot.data.trading.DrawingTool
+import com.txl.mebot.data.trading.TradingContract
 import com.txl.mebot.data.trading.TradingInterval
 import com.txl.mebot.data.trading.TradingPositionDetails
 import com.txl.mebot.data.trading.TradingPositionKey
@@ -84,8 +98,11 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.channels.ReceiveChannel
 
-private val ChartControlsMinHeight = 27.dp
+private val ChartControlsMinHeight = 36.dp
+private val TradingControlGold = Color(0xFFFFC45C)
+internal val MainChartIntervals = TradingInterval.entries.filterNot { it == TradingInterval.MONTH1 }
 
 @Composable
 internal fun rememberTradingViewModel(): TradingViewModel {
@@ -98,7 +115,7 @@ internal fun rememberTradingViewModel(): TradingViewModel {
 }
 
 @Composable
-internal fun TradingRoute(onReturnHome: () -> Unit) {
+internal fun TradingRoute(backEvents: ReceiveChannel<Unit>, onReturnHome: () -> Unit) {
     val model = rememberTradingViewModel()
     val state by model.state.collectAsStateWithLifecycle()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -117,7 +134,9 @@ internal fun TradingRoute(onReturnHome: () -> Unit) {
         }
     }
     MaterialTheme(colorScheme = TradingColors, typography = TradingTypography) {
-        TradingDrawer(model, state.contract, state.quote, state.openPositionSymbols) { openContracts, openNews ->
+        TradingDrawer(
+            model, state.contract, state.displayPrice, state.quote, state.openPositionSymbols, backEvents,
+        ) { openContracts, openNews ->
             TradingPage(state, model, onReturnHome, openContracts, openNews)
         }
     }
@@ -138,7 +157,8 @@ private fun TradingPage(
             .filterIsInstance<ComponentActivity>().firstOrNull()?.window
     }
     val overviewCapture = remember { TradingOverviewCapture() }
-    var tool by remember(contract) { mutableStateOf<DrawingTool?>(null) }
+    val reasonEditorFocus = remember { TradingReasonEditorFocus() }
+    var tool by remember(contract, state.interval) { mutableStateOf<DrawingTool?>(null) }
     var showLines by remember(contract) { mutableStateOf(false) }
     var editingPosition by remember(contract) { mutableStateOf<TradingPositionKey?>(null) }
     var reviewingPosition by remember(contract) { mutableStateOf<TradingClosedPosition?>(null) }
@@ -150,8 +170,6 @@ private fun TradingPage(
         if (onlyCurrentPosition) fillsForCurrentPositions(state.fills, state.positions.orEmpty()) else state.fills
     }
     val chartStops = remember(contract.symbol, state.positions, state.positionPlans) { state.chartStopLosses() }
-    val chartFontScale = LocalDensity.current.fontScale
-    val trendTopPadding = 6.dp + 14.dp * chartFontScale
     var selectedTrades by remember(contract) { mutableStateOf(emptyList<Long>()) }
     val listState = rememberLazyListState()
     LaunchedEffect(contract) { listState.scrollToItem(0) }
@@ -164,6 +182,7 @@ private fun TradingPage(
     }
 
     Scaffold(
+        modifier = Modifier.finishReasonEditingOnOutsideTouch(reasonEditorFocus),
         contentWindowInsets = WindowInsets.safeDrawing,
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
@@ -194,9 +213,25 @@ private fun TradingPage(
                             val hasUnreadNews by model.hasUnreadNews.collectAsStateWithLifecycle(initialValue = false)
                             val pushStatus by model.pushStatus.collectAsStateWithLifecycle()
                             TradingNoteAndNews(
-                                state.note, latestNews, pushStatus, onOpenNews = onOpenNews, onEdit = { showNote = true },
+                                state.note, latestNews, onOpenNews = onOpenNews, onEdit = { showNote = true },
                                 hasUnreadNews = hasUnreadNews,
                             )
+                            key(contract.symbol) {
+                                val hasActiveAlerts by remember(model) {
+                                    model.priceAlerts.hasActiveAlerts(contract.symbol)
+                                }.collectAsStateWithLifecycle(initialValue = false)
+                                TradingChartActions(
+                                    contract = contract,
+                                    trend = state.trend,
+                                    onlyCurrentPosition = onlyCurrentPosition,
+                                    hasActiveAlerts = hasActiveAlerts,
+                                    pushStatus = pushStatus,
+                                    onShowTrend = { showTrend = true },
+                                    onToggleFillScope = model::toggleFillScope,
+                                    onShowPriceAlerts = { showPriceAlerts = true },
+                                    onRetryPush = model::retryPushConnection,
+                                )
+                            }
                             state.marketProblem?.let {
                                 Text(
                                     it.message,
@@ -207,6 +242,7 @@ private fun TradingPage(
                             }
                             ChartControls(
                                 interval = state.interval,
+                                pendingInterval = state.pendingInterval,
                                 tool = tool,
                                 canDraw = state.bars.isNotEmpty() || state.tick != null,
                                 hasLines = state.lines.isNotEmpty(),
@@ -233,10 +269,13 @@ private fun TradingPage(
                                     onMoveLine = model::moveLine,
                                     onOlder = { symbol, interval, before -> model.older(symbol, interval, before, mainChart = true) },
                                     modifier = Modifier.fillMaxWidth().height(chartHeight),
+                                    initialRightMarginFraction = 0.25,
                                     referencePrice = state.displayPrice,
                                     stopLosses = chartStops,
                                     initialBarSpace = model.chartBarSpace,
                                     onBarSpaceChanged = model::saveChartBarSpace,
+                                    scrollPageVertically = true,
+                                    showCrosshairPriceChange = true,
                                 ) {
                                     if (state.bars.isEmpty() && state.tick == null) {
                                         Text(
@@ -246,24 +285,6 @@ private fun TradingPage(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
-                                    key(contract.symbol) {
-                                        val hasActiveAlerts by remember(model) {
-                                            model.priceAlerts.hasActiveAlerts(contract.symbol)
-                                        }.collectAsStateWithLifecycle(initialValue = false)
-                                        TradingChartActions(
-                                            trend = state.trend,
-                                            onlyCurrentPosition = onlyCurrentPosition,
-                                            hasActiveAlerts = hasActiveAlerts,
-                                            onShowTrend = { showTrend = true },
-                                            onToggleFillScope = model::toggleFillScope,
-                                            onShowPriceAlerts = { showPriceAlerts = true },
-                                            modifier = Modifier.align(Alignment.TopStart).padding(start = 7.dp, top = trendTopPadding),
-                                        )
-                                    }
-                                    TradingBinanceTradeButton(
-                                        contract,
-                                        Modifier.align(Alignment.BottomEnd).padding(end = 8.dp, bottom = 8.dp + 20.dp * chartFontScale),
-                                    )
                                 }
                             }
                             TradingFearGreedRow(state.fearGreed)
@@ -274,7 +295,16 @@ private fun TradingPage(
                         PositionStatus(state)
                     }
                     items(state.positions.orEmpty(), key = { it.position.side }) { position ->
-                        TradingPositionCard(contract, position, state.planFor(position), state.markPrice) {
+                        val animateBorder by remember(listState, position.position.side) {
+                            derivedStateOf { listState.layoutInfo.visibleItemsInfo.any { it.key == position.position.side } }
+                        }
+                        TradingPositionCard(
+                            contract, position, state.planFor(position), state.markPrice,
+                            openingReason = state.openingReasonFor(position),
+                            editorFocus = reasonEditorFocus,
+                            animateBorder = animateBorder,
+                            onSaveOpeningReason = { reason, onSaved -> model.saveOpeningReason(position, reason, onSaved) },
+                        ) {
                             editingPosition = position.key
                         }
                     }
@@ -367,27 +397,80 @@ private fun TradingPage(
 
 @Composable
 internal fun TradingChartActions(
+    contract: TradingContract,
     trend: Result<TradingTrend?>?,
     onlyCurrentPosition: Boolean,
     hasActiveAlerts: Boolean,
+    pushStatus: TradingPushStatus,
     onShowTrend: () -> Unit,
     onToggleFillScope: () -> Unit,
     onShowPriceAlerts: () -> Unit,
+    onRetryPush: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Row(
-        modifier.height(IntrinsicSize.Min),
+        modifier.fillMaxWidth().padding(horizontal = 8.dp).height(IntrinsicSize.Min),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        TradingTrendButton(trend, onClick = onShowTrend, modifier = Modifier.fillMaxHeight())
-        TradingFillScopeButton(onlyCurrentPosition, onClick = onToggleFillScope, modifier = Modifier.fillMaxHeight())
-        TradingPriceAlertButton(hasActiveAlerts, modifier = Modifier.fillMaxHeight(), onClick = onShowPriceAlerts)
+        Row(
+            Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            TradingTrendButton(trend, onClick = onShowTrend, modifier = Modifier.fillMaxHeight())
+            TradingFillScopeButton(onlyCurrentPosition, onClick = onToggleFillScope, modifier = Modifier.fillMaxHeight())
+            TradingPriceAlertButton(hasActiveAlerts, modifier = Modifier.fillMaxHeight(), onClick = onShowPriceAlerts)
+            TradingBinanceTradeButton(contract, modifier = Modifier.fillMaxHeight())
+        }
+        TradingPushStatusButton(pushStatus, onRetryPush, modifier = Modifier.fillMaxHeight())
+    }
+}
+
+@Composable
+private fun TradingPushStatusButton(
+    status: TradingPushStatus,
+    onRetry: () -> Unit,
+    modifier: Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    val (label, color) = when (status) {
+        TradingPushStatus.CHECKING -> R.string.trading_push_checking to colors.onSurfaceVariant
+        TradingPushStatus.CONNECTED -> R.string.trading_push_connected to TradingUp
+        TradingPushStatus.OFFLINE -> R.string.trading_push_offline to TradingDown
+        TradingPushStatus.UNCONFIRMED -> R.string.trading_push_unconfirmed to TradingDown
+        TradingPushStatus.NOT_CONFIGURED -> R.string.trading_push_not_configured to colors.onSurfaceVariant
+    }
+    val button = if (status != TradingPushStatus.NOT_CONFIGURED) {
+        val shape = RoundedCornerShape(5.dp)
+        Modifier.clip(shape).clickable(
+            enabled = status.canRetry,
+            onClickLabel = stringResource(R.string.trading_push_retry_action),
+            role = Role.Button,
+            onClick = hapticAction(onRetry),
+        ).background(color.copy(alpha = 0.08f))
+            .border(1.dp, color.copy(alpha = 0.32f), shape)
+    } else Modifier
+    Box(modifier.then(button).padding(horizontal = 6.dp, vertical = 3.dp), contentAlignment = Alignment.Center) {
+        Text(
+            stringResource(label), style = MaterialTheme.typography.labelSmall,
+            color = color, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
 @Composable
 private fun TradingFillScopeButton(onlyCurrentPosition: Boolean, onClick: () -> Unit, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
+    val label = stringResource(if (onlyCurrentPosition) R.string.trading_fill_scope_current else R.string.trading_fill_scope_all)
+    val styledLabel = remember(label) {
+        buildAnnotatedString {
+            append(label)
+            val marker = label.indexOf("B/S")
+            if (marker >= 0) {
+                addStyle(SpanStyle(color = TradingUp), marker, marker + 1)
+                addStyle(SpanStyle(color = TradingDown), marker + 2, marker + 3)
+            }
+        }
+    }
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
         Surface(
             onClick = hapticAction(onClick),
@@ -395,10 +478,11 @@ private fun TradingFillScopeButton(onlyCurrentPosition: Boolean, onClick: () -> 
             shape = RoundedCornerShape(6.dp),
             color = if (onlyCurrentPosition) colors.primaryContainer else colors.surfaceVariant,
             contentColor = if (onlyCurrentPosition) colors.onPrimaryContainer else colors.onSurface,
+            border = BorderStroke(1.dp, TradingControlGold),
         ) {
             Box(contentAlignment = Alignment.CenterStart) {
                 Text(
-                    stringResource(if (onlyCurrentPosition) R.string.trading_fill_scope_current else R.string.trading_fill_scope_all),
+                    styledLabel,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
@@ -407,9 +491,6 @@ private fun TradingFillScopeButton(onlyCurrentPosition: Boolean, onClick: () -> 
         }
     }
 }
-
-private val TradingState.displayPrice: Double?
-    get() = tick?.close ?: quote?.lastPrice ?: bars.lastOrNull()?.close
 
 @Composable
 internal fun TradingHeader(
@@ -473,8 +554,9 @@ internal fun TradingHeader(
 }
 
 @Composable
-private fun ChartControls(
+internal fun ChartControls(
     interval: TradingInterval,
+    pendingInterval: TradingInterval?,
     tool: DrawingTool?,
     canDraw: Boolean,
     hasLines: Boolean,
@@ -483,23 +565,34 @@ private fun ChartControls(
     onShowLines: () -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
+    val isDrawing = tool != null
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()).selectableGroup()) {
-            TradingInterval.entries.forEach { item ->
-                TradingTab(item.label, interval == item) { onInterval(item) }
+            MainChartIntervals.forEach { item ->
+                val label = if (item.chartSpan == "hour") item.apiValue else item.label
+                TradingTab(
+                    label, selected = interval == item, loading = pendingInterval == item,
+                    extraHorizontalPadding = if (item.chartSpan == "minute") 4.dp else 2.dp,
+                ) { onInterval(item) }
             }
         }
         Box {
             CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
-                TextButton(
-                    onClick = { if (tool == null) expanded = true else onTool(null) },
-                    modifier = Modifier.defaultMinSize(minWidth = 44.dp, minHeight = ChartControlsMinHeight),
-                    enabled = tool != null || canDraw || hasLines,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                ) { Text(if (tool == null) "画线" else "取消") }
+                IconButton(
+                    onClick = { if (isDrawing) onTool(null) else expanded = true },
+                    modifier = Modifier.size(width = 44.dp, height = ChartControlsMinHeight),
+                    enabled = isDrawing || canDraw || hasLines,
+                    colors = IconButtonDefaults.iconButtonColors(contentColor = MaterialTheme.colorScheme.primary),
+                ) {
+                    Icon(
+                        painterResource(if (isDrawing) R.drawable.ic_close else R.drawable.ic_trading_edit),
+                        stringResource(if (isDrawing) R.string.trading_chart_cancel_draw else R.string.trading_chart_draw),
+                        Modifier.size(19.dp),
+                    )
+                }
             }
             DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
                 DrawingTool.entries.forEach { item ->
@@ -518,23 +611,32 @@ private fun ChartControls(
 }
 
 @Composable
-private fun TradingTab(label: String, selected: Boolean, onClick: () -> Unit) {
+internal fun TradingTab(
+    label: String,
+    selected: Boolean,
+    loading: Boolean,
+    extraHorizontalPadding: Dp = 0.dp,
+    onClick: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     Box(
-        Modifier.defaultMinSize(minWidth = 30.dp, minHeight = ChartControlsMinHeight)
+        Modifier.defaultMinSize(minHeight = ChartControlsMinHeight)
             .selectable(selected, role = Role.Tab, onClick = hapticAction(onClick))
-            .padding(horizontal = 2.dp, vertical = 2.dp),
+            .padding(vertical = 2.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             label,
-            modifier = Modifier.padding(bottom = 2.dp),
-            style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.defaultMinSize(minWidth = 30.dp + extraHorizontalPadding * 2)
+                .background(if (selected) TradingControlGold else Color.Transparent, RoundedCornerShape(4.dp))
+                .padding(horizontal = 2.dp + extraHorizontalPadding, vertical = 2.dp),
+            style = MaterialTheme.typography.labelLarge,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) colors.onSurface else colors.onSurfaceVariant,
+            color = if (selected) TradingBackground else colors.onSurfaceVariant,
+            textAlign = TextAlign.Center,
         )
-        if (selected) {
-            Box(Modifier.align(Alignment.BottomCenter).size(16.dp, 2.dp).background(colors.primary, CircleShape))
+        if (loading) {
+            LinearProgressIndicator(Modifier.align(Alignment.BottomCenter).size(16.dp, 2.dp))
         }
     }
 }
@@ -560,6 +662,14 @@ private fun PositionStatus(state: TradingState) {
 
 private fun TradingState.planFor(position: TradingPositionDetails): TradingPositionPlan =
     positionPlans[position.key] ?: positionPlans[position.snapshotKey] ?: TradingPositionPlan()
+
+private fun TradingState.openingReasonFor(position: TradingPositionDetails): String? {
+    val saved = positionPlans[position.snapshotKey]?.reasons?.opening ?: positionPlans[position.key]?.reasons?.opening
+    val opening = position.openingFill?.let { anchor ->
+        fills.firstOrNull { it.scope == anchor.scope && it.symbol == anchor.symbol && it.tradeId == anchor.tradeId } ?: anchor
+    }
+    return saved ?: opening?.reason
+}
 
 internal fun TradingState.chartStopLosses(): List<TradingChartStopLoss> =
     positions.orEmpty().mapNotNull { position ->

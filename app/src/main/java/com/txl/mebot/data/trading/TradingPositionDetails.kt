@@ -6,7 +6,15 @@ import java.math.RoundingMode
 
 internal data class TradingPositionKey(val scope: String, val positionKey: String, val symbol: String = BTC_CONTRACT)
 
-internal data class TradingPositionPlan(val stopLoss: String? = null, val takeProfit: String? = null)
+internal const val POSITION_REASON_LIMIT = 1_000
+
+internal data class TradingPositionReasons(val opening: String? = null, val closing: String? = null)
+
+internal data class TradingPositionPlan(
+    val stopLoss: String? = null,
+    val takeProfit: String? = null,
+    val reasons: TradingPositionReasons = TradingPositionReasons(),
+)
 
 internal data class TradingPositionDetails(
     val position: TradingPosition,

@@ -10,7 +10,26 @@ import java.time.ZoneOffset
 internal data class TradingPositionReview(
     val fills: List<TradingFill>,
     val plan: TradingPositionPlan?,
+    val reasons: TradingPositionReasons,
 )
+
+internal data class TradingReviewOrder(
+    val fills: List<TradingFill>,
+    val quantity: BigDecimal,
+    val notional: BigDecimal,
+) {
+    val first: TradingFill get() = fills.first()
+    val last: TradingFill get() = fills.last()
+}
+
+internal fun reviewOrders(fills: List<TradingFill>): List<TradingReviewOrder> =
+    fills.groupBy { it.orderId }.values.map { order ->
+        TradingReviewOrder(
+            fills = order,
+            quantity = order.sumOf { it.quantity.toBigDecimal() },
+            notional = order.sumOf { it.quantity.toBigDecimal() * it.price.toBigDecimal() },
+        )
+    }
 
 internal data class ClosedPositionReplay(
     val positions: List<TradingClosedPosition>,
@@ -130,6 +149,25 @@ internal fun TradingClosedPosition.reviewFills(newestFirst: List<TradingFill>): 
             else -> fill
         }
     }
+
+internal fun TradingClosedPosition.reviewReasons(
+    fills: List<TradingFill>,
+    saved: TradingPositionReasons,
+): TradingPositionReasons {
+    fun reasonForOrder(tradeId: Long): String? {
+        val order = fills.firstOrNull { it.tradeId == tradeId }?.orderId ?: return null
+        return fills.asSequence()
+            .filter { it.orderId == order }
+            .mapNotNull { it.reason?.takeIf(String::isNotBlank) }
+            .distinct()
+            .joinToString("\n")
+            .takeIf(String::isNotBlank)
+    }
+    return TradingPositionReasons(
+        opening = saved.opening ?: if (openingKnown) reasonForOrder(firstTradeId) else null,
+        closing = saved.closing ?: reasonForOrder(closingTradeId),
+    )
+}
 
 internal fun TradingInterval.shiftCandles(at: Long, steps: Int): Long {
     if (this == TradingInterval.MONTH1) {

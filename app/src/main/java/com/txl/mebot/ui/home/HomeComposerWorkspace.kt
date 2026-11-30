@@ -52,10 +52,13 @@ internal fun HomeComposerWorkspace(model: HomeComposerViewModel?, onNotice: (Str
         onClear = {}, onExpand = {}, onDismiss = {}, inputLabel = stringResource(R.string.home_input_label),
         showClearAction = false, modifier = modifier,
         inputField = { fieldModifier, focused, send ->
-            HomeBotTextField(state.input, state.editable, state.dispatching,
+            HomeBotTextField(state.input, state.editable, state.dispatching, state.canSend,
                 changed = { if (model != null) model.changeInput(it) else previewInput = it },
                 chooseBot = { if (model != null) model.chooseBot(it) else previewInput = com.txl.mebot.data.home.HomeBotMention.parse(previewInput).withBot(it) },
                 onFocus = focused, onSend = send, label = stringResource(R.string.home_input_label), modifier = fieldModifier)
+        },
+        primaryButton = { buttonModifier, send ->
+            HomeComposerPrimaryButton(state, buttonModifier, onDecide = { model?.decide() }, onSend = send)
         },
         notices = {
             state.routeError?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp,

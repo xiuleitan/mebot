@@ -13,6 +13,10 @@ import com.txl.mebot.data.trading.TRADING_DAY_MS
 import com.txl.mebot.data.trading.TradingContract
 import com.txl.mebot.data.trading.TradingCredentials
 import com.txl.mebot.data.trading.TradingException
+import com.txl.mebot.data.trading.TradingPositionDetails
+import com.txl.mebot.data.trading.TradingPositionKey
+import com.txl.mebot.data.trading.TradingPositionPlan
+import com.txl.mebot.data.trading.TradingPositionReasons
 import com.txl.mebot.data.trading.TradingProblem
 import com.txl.mebot.data.trading.TradingRepository
 import com.txl.mebot.data.trading.binanceSignature
@@ -90,6 +94,128 @@ class TradingHistorySyncTest {
             sync()
             assertEquals(history, repository.closedPositions(TradingContract.BTC, 10).first())
             assertFalse(database.trading().fillSync("history-fixture", "BTCUSDT")!!.historyPending)
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun savedReasonsFollowTheOpenPositionAndItsReviewAcrossSyncAndReopen() = runBlocking<Unit> {
+        val account = FakeAccount()
+        val start = account.now
+        val openedAt = start - 900_000
+        val scope = "journal-account"
+        val contract = TradingContract.BTC
+        val provisionalKey = TradingPositionKey(scope, "BOTH:LONG:snapshot:$openedAt:60000:0.01")
+        val openingKey = TradingPositionKey(scope, "BOTH:LONG:fill:1")
+        val draft = TradingPositionReasons("等待回踩\n顺势入场", "趋势反转就离场")
+        val revised = draft.copy(opening = "回踩完成后入场")
+        val database = MebotDatabase.create(context)
+        try {
+            database.trading().saveConnection(TradingConnection(scope = scope, ciphertext = byteArrayOf(1), iv = byteArrayOf(2)))
+            val repository = TradingRepository(database, FixtureCipher, BinanceTradingApi(account.client))
+            repository.savePositionPlan(provisionalKey, "59000", "62000")
+            repository.savePositionReasons(provisionalKey, draft)
+            assertEquals(TradingPositionPlan("59000", "62000", draft), repository.positionPlans(contract).first()[provisionalKey])
+
+            account.now = start - 500_000
+            account.positionRows = listOf(account.position(contract.symbol, "BOTH", "0.01").put("updateTime", openedAt))
+            var active = emptyList<TradingPositionDetails>()
+            repository.syncAccount(contract, onPosition = { active = it }, onPositionError = { error(it.message) })
+            assertEquals(openingKey, active.single().key)
+            assertEquals(TradingPositionPlan("59000", "62000", draft), repository.positionPlans(contract).first()[openingKey])
+
+            val updatedAt = openedAt + 60_000
+            val laterSnapshot = TradingPositionKey(scope, "BOTH:LONG:snapshot:$updatedAt:60000:0.01")
+            val beforeResync = draft.copy(opening = "连接恢复后核对趋势")
+            repository.savePositionReasons(laterSnapshot, TradingPositionReasons(opening = beforeResync.opening))
+            account.positionRows = listOf(account.position(contract.symbol, "BOTH", "0.01").put("updateTime", updatedAt))
+            repository.syncAccount(contract, onPosition = { active = it }, onPositionError = { error(it.message) })
+            assertEquals(openingKey, active.single().key)
+            val afterResync = repository.positionPlans(contract).first()
+            assertEquals(beforeResync, afterResync[openingKey]?.reasons)
+            assertEquals(TradingPositionReasons(), afterResync[laterSnapshot]?.reasons)
+
+            repository.savePositionReasons(openingKey, TradingPositionReasons(opening = revised.opening), verifiedPosition = openedAt..updatedAt)
+            repository.savePositionPlan(openingKey, "58,000", "62,000")
+            assertEquals(TradingPositionPlan("58000", "62000", revised), repository.positionPlans(contract).first()[openingKey])
+            account.positionRows = emptyList()
+            account.now = start + 5_000
+            repository.syncAccount(contract, onPosition = { assertTrue(it.isEmpty()) }, onPositionError = { error(it.message) })
+        } finally {
+            database.close()
+        }
+        val reopened = MebotDatabase.create(context)
+        try {
+            val repository = TradingRepository(reopened, FixtureCipher, BinanceTradingApi(account.client))
+            val history = repository.closedPositions(contract, 10).first()
+            assertEquals(listOf(4L, 2L), history.map { it.closingTradeId })
+            val review = repository.positionReview(history.last())
+            assertEquals(revised, review.reasons)
+            assertEquals(TradingPositionPlan("58000", "62000", revised), review.plan)
+            assertEquals(TradingPositionReasons(), repository.positionReview(history.first()).reasons)
+        } finally {
+            reopened.close()
+        }
+    }
+
+    @Test
+    fun aClosingReasonFollowsItsClosedPositionWhenTheOpeningFillIsFoundLater() = runBlocking<Unit> {
+        val account = FakeAccount()
+        val scope = "closing-journal-account"
+        val contract = TradingContract.BTC
+        val original = TradingPositionReasons("开单依据", "原先写的平仓计划")
+        val addedClosingReason = "趋势反转，全部平仓"
+        val database = MebotDatabase.create(context)
+        try {
+            val dao = database.trading()
+            dao.saveConnection(TradingConnection(scope = scope, ciphertext = byteArrayOf(1), iv = byteArrayOf(2)))
+            val repository = TradingRepository(database, FixtureCipher, BinanceTradingApi(account.client))
+            repository.savePositionReasons(TradingPositionKey(scope, "BOTH:LONG:fill:1"), original)
+            account.now += 5_000
+            repository.syncAccount(contract, onPosition = { assertTrue(it.isEmpty()) }, onPositionError = { error(it.message) })
+            val completed = repository.closedPositions(contract, 10).first().last()
+            val partial = completed.copy(firstTradeId = completed.closingTradeId, firstTradeAt = completed.closedAt, openingKnown = false)
+            dao.saveClosedPositions(listOf(partial))
+            repository.saveClosedPositionReason(partial, " $addedClosingReason ")
+            assertEquals(TradingPositionReasons(closing = addedClosingReason), repository.positionReview(partial).reasons)
+            dao.saveClosedPositions(listOf(completed))
+        } finally {
+            database.close()
+        }
+        val reopened = MebotDatabase.create(context)
+        try {
+            val repository = TradingRepository(reopened, FixtureCipher, BinanceTradingApi(account.client))
+            val history = repository.closedPositions(contract, 10).first()
+            val completed = history.last()
+            assertEquals(original.copy(closing = addedClosingReason), repository.positionReview(completed).reasons)
+            assertEquals(TradingPositionReasons(), repository.positionReview(history.first()).reasons)
+            repository.saveClosedPositionReason(completed, "")
+            assertEquals(original.copy(closing = ""), repository.positionReview(completed).reasons)
+        } finally {
+            reopened.close()
+        }
+    }
+
+    @Test
+    fun theClosedRoundCanRecoverReasonsSavedBeforeTheOpeningFillWasLinked() = runBlocking<Unit> {
+        val account = FakeAccount()
+        val scope = "early-journal-account"
+        val contract = TradingContract.BTC
+        val snapshotAt = account.now - 900_000
+        val database = MebotDatabase.create(context)
+        try {
+            database.trading().saveConnection(TradingConnection(scope = scope, ciphertext = byteArrayOf(1), iv = byteArrayOf(2)))
+            val repository = TradingRepository(database, FixtureCipher, BinanceTradingApi(account.client))
+            val reasons = TradingPositionReasons("开盘趋势延续", "演练结束")
+            repository.savePositionReasons(TradingPositionKey(scope, "BOTH:LONG:fill:1"), reasons.copy(closing = "旧平仓计划"))
+            repository.savePositionReasons(TradingPositionKey(scope, "BOTH:LONG:snapshot:$snapshotAt:60000:0.01"), reasons)
+            account.now += 5_000
+            repository.syncAccount(contract, onPosition = { assertTrue(it.isEmpty()) }, onPositionError = { error(it.message) })
+            val history = repository.closedPositions(contract, 10).first()
+            assertEquals(listOf(4L, 2L), history.map { it.closingTradeId })
+            assertEquals(reasons, repository.positionReview(history.last()).reasons)
+            assertEquals(TradingPositionReasons(), repository.positionReview(history.first()).reasons)
         } finally {
             database.close()
         }

@@ -9,6 +9,7 @@ import com.txl.mebot.data.trading.TradingInterval
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -33,6 +34,21 @@ class TradingDisplayPreferenceTest {
     }
 
     @Test
+    fun aPreviouslySavedMonthlyChartOpensWeeklyAndNewSelectionsStillRestore() {
+        val application = ApplicationProvider.getApplicationContext<MebotApplication>()
+        val display = application.getSharedPreferences("trading_display", Context.MODE_PRIVATE)
+        assertTrue(display.edit().putString("interval", "1M").commit())
+
+        val model = TradingViewModel(application)
+        assertEquals(TradingInterval.W1, model.state.value.interval)
+        model.selectInterval(TradingInterval.MONTH1)
+        assertEquals(TradingInterval.W1, model.state.value.interval)
+
+        model.selectInterval(TradingInterval.D1)
+        assertEquals(TradingInterval.D1, TradingViewModel(application).state.value.interval)
+    }
+
+    @Test
     fun watchlistColorsSeparateDefaultCategoriesAndRestoreTheUserChoice() {
         val application = ApplicationProvider.getApplicationContext<MebotApplication>()
         val display = application.getSharedPreferences("trading_display", Context.MODE_PRIVATE)
@@ -48,6 +64,22 @@ class TradingDisplayPreferenceTest {
         val colors = watchlistCategoryColors(names, reopened.overrides.value)
         assertEquals(picked, colors["原油"])
         assertEquals(names.size, colors.values.toSet().size)
+    }
+
+    @Test
+    fun watchlistTitleKeepsTheFullTextAndClearingItRestoresTheDefault() {
+        val application = ApplicationProvider.getApplicationContext<MebotApplication>()
+        val initial = TradingViewModel(application)
+        assertNull(initial.watchlistTitle.value)
+
+        val title = "等待机会\n观察趋势\n控制仓位"
+        initial.saveWatchlistTitle(title)
+        val reopened = TradingViewModel(application)
+        assertEquals(title, reopened.watchlistTitle.value)
+
+        reopened.saveWatchlistTitle(" \n ")
+        assertNull(reopened.watchlistTitle.value)
+        assertNull(TradingViewModel(application).watchlistTitle.value)
     }
 
     @Test

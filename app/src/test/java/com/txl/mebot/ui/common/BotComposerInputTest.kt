@@ -25,6 +25,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import com.txl.mebot.data.home.HomeBot
 import com.txl.mebot.data.home.HomeBotMention
 import com.txl.mebot.ui.home.HomeBotTextField
+import com.txl.mebot.ui.home.HomeComposerPrimaryButton
 import com.txl.mebot.ui.home.HomeComposerState
 import com.txl.mebot.R
 import com.txl.mebot.data.local.FlashnoteStatus
@@ -107,7 +108,7 @@ class BotComposerInputTest {
                 mediaExpanded = false, onAdd = {}, onInputChanged = { input.value = it }, onInputFocus = {},
                 onSend = {}, inputLabel = "首页输入", hasPendingMedia = false,
                 inputField = { modifier, focused, send ->
-                    HomeBotTextField(input.value, true, false, { input.value = it },
+                    HomeBotTextField(input.value, true, false, HomeComposerState(input = input.value, loaded = true).canSend, { input.value = it },
                         { input.value = HomeBotMention.parse(input.value).withBot(it) }, focused, send, "首页输入", modifier)
                 })
         }
@@ -141,7 +142,7 @@ class BotComposerInputTest {
             BotComposerInput(input.value, true, false, HomeComposerState(input = input.value, loaded = true).canSend,
                 false, {}, { input.value = it }, {}, { sends++ }, "首页输入", false,
                 inputField = { modifier, focused, send ->
-                    HomeBotTextField(input.value, true, false, { input.value = it },
+                    HomeBotTextField(input.value, true, false, HomeComposerState(input = input.value, loaded = true).canSend, { input.value = it },
                         { input.value = HomeBotMention.parse(input.value).withBot(it) }, focused, send, "首页输入", modifier)
                 })
         }
@@ -166,7 +167,7 @@ class BotComposerInputTest {
         show {
             BotComposerInput(input.value, true, false, false, false, {}, { input.value = it }, {}, {}, "首页输入", false,
                 inputField = { modifier, focused, send ->
-                    HomeBotTextField(input.value, true, false, { input.value = it }, {}, focused, send, "首页输入", modifier)
+                    HomeBotTextField(input.value, true, false, false, { input.value = it }, {}, focused, send, "首页输入", modifier)
                 })
         }
         requireNotNull(described("首页输入").config.getOrNull(SemanticsActions.SetSelection)?.action).invoke(2, 2, false)
@@ -175,6 +176,54 @@ class BotComposerInputTest {
         assertEquals(androidx.compose.ui.text.TextRange(6), described("首页输入").config.getOrNull(SemanticsProperties.TextSelectionRange))
         input.value = "@订阅管理 明天买菜"; frames(80)
         assertEquals(androidx.compose.ui.text.TextRange(8), described("首页输入").config.getOrNull(SemanticsProperties.TextSelectionRange))
+    }
+
+    @Test fun homePrimaryButtonJudgesFirstAndOnlyOffersSendingAfterABotIsSelected() {
+        val state = mutableStateOf(HomeComposerState(loaded = true))
+        var decisions = 0
+        var sends = 0
+        val sendLabel = controller.get().getString(R.string.send_message)
+        val decideLabel = controller.get().getString(R.string.home_decide_bot)
+        val progressLabel = controller.get().getString(R.string.home_deciding_bot)
+        show {
+            val current = state.value
+            BotComposerInput(current.input, current.editable, current.dispatching, current.canSend,
+                false, {}, {}, {}, { sends++ }, "首页输入", false,
+                inputField = { modifier, focused, send ->
+                    HomeBotTextField(current.input, current.editable, current.dispatching, current.canSend,
+                        { state.value = state.value.copy(input = it) }, {}, focused, send, "首页输入", modifier)
+                },
+                primaryButton = { modifier, send ->
+                    HomeComposerPrimaryButton(current, modifier, onDecide = {
+                        decisions++
+                        state.value = state.value.copy(deciding = true)
+                    }, onSend = send)
+                })
+        }
+        assertNotNull(described(sendLabel).config.getOrNull(SemanticsProperties.Disabled))
+        tap(sendLabel)
+        requireNotNull(described("首页输入").config.getOrNull(SemanticsActions.SetText)?.action).invoke(AnnotatedString("明天买菜"))
+        frames(180)
+        assertNull(described(decideLabel).config.getOrNull(SemanticsProperties.Disabled))
+        assertNotEquals(ImeAction.Send, described("首页输入").config.getOrNull(SemanticsProperties.ImeAction))
+        described("首页输入").config.getOrNull(SemanticsActions.OnImeAction)?.action?.invoke()
+        assertEquals(0, decisions)
+        assertEquals(0, sends)
+
+        tap(decideLabel)
+        frames(180)
+        assertNotNull(described(progressLabel).config.getOrNull(SemanticsProperties.Disabled))
+        tap(progressLabel)
+        assertEquals(1, decisions)
+        assertEquals(0, sends)
+
+        state.value = state.value.copy(input = "@日程 明天买菜", deciding = false)
+        frames(180)
+        assertNull(described(sendLabel).config.getOrNull(SemanticsProperties.Disabled))
+        assertEquals(ImeAction.Send, described("首页输入").config.getOrNull(SemanticsProperties.ImeAction))
+        tap(sendLabel)
+        assertEquals(1, sends)
+        assertEquals(1, decisions)
     }
 
     @Test fun pendingMediaRemoveAndAddHaveIndependentTouchTargetsAndRespectBusyState() {

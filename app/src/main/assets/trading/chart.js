@@ -6,34 +6,48 @@ const crosshairPrice = document.getElementById('crosshair-price');
 const crosshairDelta = document.getElementById('crosshair-delta');
 const crosshairValue = document.getElementById('crosshair-value');
 const chart = library.init(chartElement, { locale: 'zh-CN', styles: 'dark' });
+chart.setStyles({ grid: { show: false }, candle: { tooltip: { showRule: 'none' } } });
 const store = chart.getChartStore();
 const candlePane = 'candle_pane';
 const timeAxisPane = 'x_axis_pane';
 const fillsGroup = 'trading-fills';
+const orderLabelPrefix = 'order:';
 const linesGroup = 'trading-lines';
 const stopLossId = 'position-stop-losses';
 const draftId = 'trading-draft';
 const horizontalLine = 'horizontalStraightLine';
 const lineHitRadius = 9;
 const handleHitRadius = 13;
+const drawingBandStyle = { color: '#78B8F450', size: 10, style: 'solid', lineCap: 'round' };
+const pageDragSlop = 6;
+const chartLongPressTime = 500; // KLineChart's touch long press delay.
+const priceRangeMotionMillis = 260;
 const utcDay = 86_400_000;
 const weekMillis = 7 * utcDay;
 const weekendBounds = new Map();
+const positionRangeTint = '#FFD56B2A';
 const periodMillis = { minute: 60_000, hour: 3_600_000, day: utcDay };
 const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 const priceAxis = chart.getYAxes({ paneId: candlePane })[0];
 let candles = [];
+let hasLaterCandles = false;
 let symbol = null;
 let period = null;
+let pendingRightMargin = null;
+let pendingFocusTime = null;
+let positionRange = null;
 let windowRevision = 0;
 let subscription = null;
 let fills = [];
+let fillQuantityLabels = {};
 let lines = [];
 let stopLosses = [];
 let tool = null;
 let pendingHistory = null;
 let nextRequest = 1;
 let priceDrag = null;
+let pageDrag = null;
+let scrollPageVertically = false;
 let selectedLineId = null;
 let lineDrag = null;
 let pendingLineMove = null;
@@ -42,7 +56,7 @@ let up = '#53CFA7';
 let down = '#F17C91';
 let fontScale = 1;
 let weekendCalendar = createWeekendCalendar();
-let weekendFrame = 0;
+let timeBandsFrame = 0;
 let priceRangeMotionUntil = 0;
 let priceRangeFrame = 0;
 let lastPriceRange = null;
@@ -52,7 +66,6 @@ let referencePrice = null;
 let saveBarSpaceEnabled = false;
 let barSpaceSaveTimer = 0;
 let crosshairFrame = 0;
-let lastCandleDetails = null;
 
 function fontSize(size) {
   return Math.round(size * fontScale);
@@ -74,7 +87,7 @@ library.registerOverlay({
   totalStep: 2,
   needDefaultPointFigure: false,
   createPointFigures: ({ coordinates, overlay, bounding }) => {
-    const marks = coordinates.map(({ x, y }, index) => ({ x, y, side: overlay.extendData[index] }))
+    const marks = coordinates.map(({ x, y }, index) => ({ x, y, ...overlay.extendData[index] }))
       .filter(({ x, y }) => x >= 0 && x <= bounding.width && y >= 0 && y <= bounding.height)
       .sort((a, b) => a.y - b.y);
     const labelSize = fontSize(8.5);
@@ -82,6 +95,7 @@ library.registerOverlay({
     const dashWidth = 10;
     const dashBorderColor = '#FFD54A';
     const labelWidth = labelSize + 4;
+    const sideSpacing = (dashWidth + labelWidth + 2) / 2;
     const splitSides = marks.some((mark, index) => {
       const previous = marks[index - 1];
       return previous && mark.side !== previous.side && mark.y - previous.y < labelGap;
@@ -89,14 +103,19 @@ library.registerOverlay({
     const lastPriceY = { BUY: -Infinity, SELL: -Infinity };
     const lastLetterY = { BUY: -Infinity, SELL: -Infinity };
     const figures = [];
-    for (const { x, y, side } of marks) {
+    const amounts = [];
+    for (const { x, y, side, quantities } of marks) {
+      const buy = side === 'BUY';
+      const sideOffset = splitSides ? (buy ? -sideSpacing : sideSpacing) : 0;
+      const left = x + sideOffset - dashWidth / 2;
+      const right = left + dashWidth;
+      for (const { tradeId, text } of quantities) {
+        // When B and S share a price area, keep the amounts clear of both letters.
+        amounts.push({ x: x + (splitSides ? sideSpacing : 0) + dashWidth / 2 + 3, y, side, tradeId, text });
+      }
       if (lastPriceY[side] === y) continue;
       lastPriceY[side] = y;
 
-      const buy = side === 'BUY';
-      const sideOffset = splitSides ? (buy ? -1 : 1) * (dashWidth + labelWidth + 2) / 2 : 0;
-      const left = x + sideOffset - dashWidth / 2;
-      const right = left + dashWidth;
       const showLetter = y - lastLetterY[side] >= labelGap;
       const tapLeft = left - (showLetter ? labelWidth : 2);
       const dash = { coordinates: [{ x: left, y }, { x: right, y }] };
@@ -125,6 +144,21 @@ library.registerOverlay({
         });
       }
     }
+    let lastAmountY = -Infinity;
+    for (const [index, { x, y, side, tradeId, text }] of amounts.entries()) {
+      const limit = bounding.height - (amounts.length - index - 0.5) * labelGap;
+      const amountY = Math.min(limit, Math.max(y, lastAmountY + labelGap, labelGap / 2));
+      lastAmountY = amountY;
+      figures.push({
+        key: orderLabelPrefix + tradeId, type: 'text',
+        attrs: { x, y: amountY, text, align: 'left', baseline: 'middle' },
+        styles: {
+          color: side === 'BUY' ? up : down, size: labelSize, weight: 600,
+          backgroundColor: background, borderRadius: 2, paddingLeft: 2, paddingRight: 2,
+          paddingTop: 1, paddingBottom: 1
+        }
+      });
+    }
     return figures;
   }
 });
@@ -145,15 +179,18 @@ library.registerFigure({
 library.registerOverlay({
   name: 'mebotSavedLine',
   totalStep: 2,
-  createPointFigures: ({ coordinates, bounding }) => {
+  createPointFigures: ({ coordinates, bounding, overlay }) => {
     const [first, second] = coordinates;
     if (!first) return [];
     const start = second ? first : { x: 0, y: first.y };
     const end = second ?? { x: bounding.width, y: first.y };
-    return [
-      { type: 'line', attrs: { coordinates: [start, end] }, ignoreEvent: true },
-      { type: 'mebotLineHit', attrs: { start, end }, ignoreEvent: tool !== null }
-    ];
+    const attrs = { coordinates: [start, end] };
+    const figures = [{ type: 'line', attrs, styles: drawingBandStyle, ignoreEvent: true }];
+    if (overlay.id === selectedLineId) {
+      figures.push({ type: 'line', attrs, styles: { size: 1 }, ignoreEvent: true });
+    }
+    figures.push({ type: 'mebotLineHit', attrs: { start, end }, ignoreEvent: tool !== null });
+    return figures;
   }
 });
 
@@ -201,13 +238,13 @@ library.registerOverlay({
 chart.setDataLoader({
   getBars: ({ type, timestamp, callback }) => {
     if (type === 'init') {
-      callback(candles, { forward: candles.length > 0, backward: false });
+      callback(candles, { forward: candles.length > 0, backward: hasLaterCandles });
       return;
     }
-    if (type === 'forward' && timestamp !== null && period !== null) {
+    if ((type === 'forward' || type === 'backward') && timestamp !== null && period !== null) {
       const id = nextRequest++;
       pendingHistory = { id, callback };
-      send({ type: 'older', id, before: timestamp, interval: period.id });
+      send({ type: type === 'forward' ? 'older' : 'newer', id, time: timestamp, interval: period.id });
       return;
     }
     callback([], false);
@@ -223,6 +260,20 @@ chart.setOffsetRightDistance(36);
 chart.overrideYAxis({ paneId: candlePane, id: priceAxis.id, inside: true, createRange: easePriceRange });
 for (const axis of chart.getYAxes({ paneId: volumePane })) {
   chart.overrideYAxis({ paneId: volumePane, id: axis.id, inside: true });
+}
+
+function applyRightMarginAfterLayout() {
+  if (pendingRightMargin === null) return;
+  // KLineChart applies its pending layout in a microtask.
+  queueMicrotask(() => {
+    if (pendingRightMargin === null) return;
+    const width = chart.getSize(candlePane, 'main')?.width ?? 0;
+    if (width <= 0) return;
+    // The last candle is drawn half a bar to the left of the right offset.
+    const offset = width * pendingRightMargin - chart.getBarSpace().bar / 2;
+    pendingRightMargin = null;
+    chart.setOffsetRightDistance(Math.max(0, offset));
+  });
 }
 
 function resetPriceRangeMotion() {
@@ -290,25 +341,84 @@ function zoomedRange(origin, factor) {
   };
 }
 
+function consumeChartTouch(event) {
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}
+
+function scrollPageOnVerticalDrag(event) {
+  const drag = pageDrag;
+  if (!drag) return false;
+  if (event.touches.length !== 1) {
+    if (!drag.active) {
+      pageDrag = null;
+      return false;
+    }
+    consumeChartTouch(event);
+    return true;
+  }
+
+  const touch = event.touches[0];
+  const elapsed = event.timeStamp - drag.lastTime;
+  if (!drag.active) {
+    const dx = Math.abs(touch.screenX - drag.x);
+    const dy = Math.abs(touch.screenY - drag.lastY);
+    if (elapsed >= chartLongPressTime || (dx >= pageDragSlop && dx >= dy)) {
+      pageDrag = null;
+      return false;
+    }
+    if (dy < pageDragSlop) {
+      consumeChartTouch(event);
+      return true;
+    }
+    drag.active = true;
+    // End the chart's pending pan and long press, then keep using real touch moves for the page.
+    drag.chartCancel = new TouchEvent('touchcancel', { bubbles: true, changedTouches: [touch] });
+    event.target.dispatchEvent(drag.chartCancel);
+    drag.chartCancel = null;
+  }
+
+  consumeChartTouch(event);
+  // Screen coordinates are stable as the page moves the WebView underneath the finger.
+  const delta = drag.lastY === null ? 0 : (touch.screenY - drag.lastY) * window.devicePixelRatio;
+  drag.lastY = touch.screenY;
+  drag.lastTime = event.timeStamp;
+  drag.velocity = elapsed > 0 ? delta * 1000 / elapsed : 0;
+  if (delta !== 0) send({ type: 'pageScroll', delta });
+  return true;
+}
+
 // Inside axes share the main pane's hit area. Route vertical drags on the price labels here.
 chartElement.addEventListener('touchstart', event => {
   priceDrag = null;
+  if (pageDrag?.active) {
+    pageDrag.lastY = null;
+    pageDrag.velocity = 0;
+    consumeChartTouch(event);
+    return;
+  }
+  pageDrag = null;
   if (lineDrag) {
     // The selected line owns this gesture, so the chart must not start its pan or long press.
-    event.preventDefault();
-    event.stopImmediatePropagation();
+    consumeChartTouch(event);
     return;
   }
   if (event.touches.length !== 1 || tool) return;
-  const { clientX: x, clientY: y } = event.touches[0];
+  const { clientX: x, clientY: y, screenX, screenY } = event.touches[0];
   const bounds = chart.getDom(candlePane, 'yAxis')?.getBoundingClientRect();
-  if (!bounds || x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom) return;
+  if (!bounds || x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom) {
+    if (scrollPageVertically && priceAxis.getAutoCalcTickFlag()) {
+      pageDrag = { x: screenX, lastY: screenY, lastTime: event.timeStamp, velocity: 0, active: false };
+    }
+    return;
+  }
   const origin = priceAxis.getRange();
   if (!Number.isFinite(origin.range) || origin.range <= 0) return;
   priceDrag = { x, y, height: bounds.height, origin: { ...origin }, active: false };
 }, { capture: true, passive: false });
 
 chartElement.addEventListener('touchmove', event => {
+  if (scrollPageOnVerticalDrag(event)) return;
   if (!priceDrag || event.touches.length !== 1) return;
   const touch = event.touches[0];
   const dy = touch.clientY - priceDrag.y;
@@ -321,14 +431,24 @@ chartElement.addEventListener('touchmove', event => {
     if (Math.abs(dy) < 6) return;
     priceDrag.active = true;
   }
-  event.preventDefault();
-  event.stopImmediatePropagation();
+  consumeChartTouch(event);
   const factor = Math.exp(dy / priceDrag.height);
   setPriceRange(zoomedRange(priceDrag.origin, factor));
 }, { capture: true, passive: false });
 
-for (const event of ['touchend', 'touchcancel']) {
-  chartElement.addEventListener(event, () => { priceDrag = null; }, true);
+for (const type of ['touchend', 'touchcancel']) {
+  chartElement.addEventListener(type, event => {
+    priceDrag = null;
+    if (event === pageDrag?.chartCancel) return;
+    if (pageDrag?.active) {
+      consumeChartTouch(event);
+      if (type === 'touchend' && event.touches.length > 0) return;
+      if (type === 'touchend' && event.timeStamp - pageDrag.lastTime <= 75) {
+        send({ type: 'pageFling', velocity: pageDrag.velocity });
+      }
+    }
+    pageDrag = null;
+  }, { capture: true, passive: false });
 }
 
 function barOpen(time) {
@@ -346,6 +466,33 @@ function barOpen(time) {
   // Use a loaded candle's open time for the exchange's interval alignment.
   const anchor = chart.getDataList()[0]?.timestamp ?? 0;
   return anchor + Math.floor((time - anchor) / duration) * duration;
+}
+
+function coordinateForTime(time, index = store.timestampToDataIndex(time)) {
+  const before = store.dataIndexToTimestamp(index);
+  const after = store.dataIndexToTimestamp(index + 1);
+  const fraction = after > before ? (time - before) / (after - before) : 0;
+  return store.dataIndexToCoordinate(index + fraction);
+}
+
+function centerReviewFocus() {
+  if (pendingFocusTime === null || !period) return;
+  const bounds = chart.getSize(candlePane, 'main');
+  if (!bounds?.width || chart.getDataList().length === 0) return;
+
+  const time = pendingFocusTime;
+  pendingFocusTime = null;
+  const candleTime = barOpen(time);
+  const index = store.timestampToDataIndex(candleTime);
+  if (chart.getDataList()[index]?.timestamp !== candleTime) return;
+
+  resetPriceRangeMotion();
+  chart.scrollByDistance(bounds.width / 2 - coordinateForTime(time, index), 0);
+  // The selected time is centered while the crosshair reads its containing candle.
+  chart.executeAction('onCrosshairChange', {
+    x: store.dataIndexToCoordinate(index), y: Math.min(36, bounds.height / 2), paneId: candlePane
+  });
+  scheduleCrosshairRefresh();
 }
 
 function createWeekendCalendar() {
@@ -379,12 +526,36 @@ function weekendRange(saturday) {
   return weekendBounds.get(saturday);
 }
 
-function paintWeekendAxis() {
-  const axis = chart.getDom(timeAxisPane, 'main');
+function setTimeBandBackgrounds(weekend, position = '') {
+  const gradient = [position, weekend].filter(Boolean).join(', ');
+  for (const [paneId, alpha] of [[timeAxisPane, '40'], [candlePane, '1C'], [volumePane, '1C']]) {
+    const pane = chart.getDom(paneId, 'main');
+    if (!pane) continue;
+    pane.style.setProperty('--weekend-tint', down + alpha);
+    pane.style.backgroundImage = gradient;
+  }
+}
+
+function positionGradient(width, from, to) {
+  if (!positionRange) return '';
+  const start = Math.max(from, positionRange.start);
+  const end = Math.min(to, positionRange.end);
+  if (end < start) return '';
+  const startX = coordinateForTime(start);
+  const endX = coordinateForTime(end);
+  if (startX >= width || endX <= 0) return '';
+  // Keep very short trades visible, including fills with the same timestamp.
+  const left = Math.max(0, Math.min(startX, width - 2)).toFixed(2) + 'px';
+  const right = Math.min(width, Math.max(Math.max(0, startX) + 2, endX)).toFixed(2) + 'px';
+  return 'linear-gradient(to right, transparent ' + left + ', ' + positionRangeTint + ' ' +
+    left + ' ' + right + ', transparent ' + right + ')';
+}
+
+function paintTimeBands() {
   const width = chart.getSize(timeAxisPane, 'main')?.width;
-  if (!axis || !width) return;
+  if (!width) return;
   if (!period || chart.getDataList().length === 0) {
-    axis.style.backgroundImage = '';
+    setTimeBandBackgrounds('');
     return;
   }
 
@@ -412,7 +583,6 @@ function paintWeekendAxis() {
   const daysSinceSaturday = (localDate.getUTCDay() + 1) % 7;
   const saturday = localDate.getTime() - daysSinceSaturday * utcDay;
   const stops = [];
-  const tint = down + '40';
   for (let date = saturday; ; date += weekMillis) {
     const [start, end] = weekendRange(date);
     if (start >= to) break;
@@ -422,16 +592,17 @@ function paintWeekendAxis() {
     if (right <= left) continue;
     const leftStop = left.toFixed(2) + 'px';
     const rightStop = right.toFixed(2) + 'px';
-    stops.push('transparent ' + leftStop, tint + ' ' + leftStop + ' ' + rightStop, 'transparent ' + rightStop);
+    stops.push('transparent ' + leftStop, 'var(--weekend-tint) ' + leftStop + ' ' + rightStop, 'transparent ' + rightStop);
   }
-  axis.style.backgroundImage = stops.length ? 'linear-gradient(to right, ' + stops.join(', ') + ')' : '';
+  const weekendGradient = stops.length ? 'linear-gradient(to right, ' + stops.join(', ') + ')' : '';
+  setTimeBandBackgrounds(weekendGradient, positionGradient(width, from, to));
 }
 
-function scheduleWeekendAxis() {
-  if (weekendFrame) return;
-  weekendFrame = requestAnimationFrame(() => {
-    weekendFrame = 0;
-    paintWeekendAxis();
+function scheduleTimeBands() {
+  if (timeBandsFrame) return;
+  timeBandsFrame = requestAnimationFrame(() => {
+    timeBandsFrame = 0;
+    paintTimeBands();
   });
 }
 
@@ -445,7 +616,10 @@ function paintFills() {
     if (!availableBars.has(bar)) continue;
     if (!groups.has(bar)) groups.set(bar, { levels: new Map(), tradeIds: { BUY: [], SELL: [] } });
     const group = groups.get(bar);
-    group.levels.set(fill.side + ':' + fill.price, fill);
+    const key = fill.side + ':' + fill.price;
+    if (!group.levels.has(key)) group.levels.set(key, { side: fill.side, price: fill.price, quantities: [] });
+    const amount = fillQuantityLabels[fill.id];
+    if (amount !== undefined) group.levels.get(key).quantities.push({ tradeId: fill.id, text: amount });
     group.tradeIds[fill.side].push(fill.id);
   }
   for (const [bar, { levels, tradeIds }] of groups) {
@@ -454,9 +628,10 @@ function paintFills() {
       name: 'mebotFill', groupId: fillsGroup, id: 'fill:' + bar, lock: true,
       fixedZLevel: true, zLevel: 2,
       points: prices.map(fill => ({ timestamp: bar, value: fill.price })),
-      extendData: prices.map(fill => fill.side),
+      extendData: prices,
       onClick: ({ figure }) => {
-        const ids = tradeIds[figure?.key];
+        const key = figure?.key;
+        const ids = key?.startsWith(orderLabelPrefix) ? [key.slice(orderLabelPrefix.length)] : tradeIds[key];
         if (ids) send({ type: 'fill', tradeIds: ids });
       }
     });
@@ -492,7 +667,7 @@ function selectLine(id) {
     chart.overrideOverlay({
       id: lineId, zLevel: selected ? 1 : 0,
       needDefaultPointFigure: handles, needDefaultXAxisFigure: handles, needDefaultYAxisFigure: selected,
-      styles: { line: { size: selected ? 2 : 1 }, point: { radius: 5, borderSize: 2 } }
+      styles: { point: { radius: 5, borderSize: 2 } }
     });
   }
   styleLine(before, false);
@@ -634,6 +809,7 @@ function chooseTool(next) {
   const kind = tool;
   chart.createOverlay({
     name: kind, id: draftId, paneId: candlePane,
+    styles: { line: drawingBandStyle },
     onDrawEnd: ({ overlay }) => send({
       type: 'line', kind,
       points: overlay.points.map(point => ({ time: point.timestamp, price: point.value }))
@@ -662,10 +838,6 @@ function applyPalette(palette) {
   crosshairPrice.style.setProperty('--crosshair-neutral', grid);
   crosshairPrice.style.setProperty('--crosshair-text', palette.text);
   chart.setStyles({
-    grid: {
-      horizontal: { color: grid, style: 'solid' },
-      vertical: { color: grid, style: 'solid' }
-    },
     candle: {
       bar: {
         upColor: up, upBorderColor: up, upWickColor: up,
@@ -680,23 +852,6 @@ function applyPalette(palette) {
           line: { style: 'dashed', dashedValue: [3, 3] },
           text: priceLabel
         }
-      },
-      tooltip: {
-        showRule: customCrosshair ? 'none' : 'follow_cross',
-        showType: 'rect',
-        title: { show: false },
-        legend: {
-          size: smallText, color: palette.text,
-          marginTop: 2, marginBottom: 2, marginLeft: 3, marginRight: 3,
-          template: [
-            { title: '', value: '{time}' },
-            { title: '开', value: '{open}' },
-            { title: '高', value: '{high}' },
-            { title: '低', value: '{low}' },
-            { title: '收', value: '{close}' }
-          ]
-        },
-        rect: { color: background, borderColor: grid }
       }
     },
     indicator: {
@@ -731,26 +886,12 @@ function applyPalette(palette) {
   chart.setPaneOptions({ id: volumePane, height: fontSize(33), minHeight: fontSize(27), dragEnabled: false });
 }
 
-function sendCandleDetails(details) {
-  const key = windowRevision + ':' + JSON.stringify(details);
-  if (key === lastCandleDetails) return;
-  lastCandleDetails = key;
-  send({ type: 'candleDetails', details });
-}
-
 function refreshCrosshair() {
-  const { paneId, x, y, kLineData: candle } = store.getCrosshair();
+  const { paneId, y, kLineData: candle } = store.getCrosshair();
   if (!customCrosshair || !paneId || !candle || !Number.isFinite(y)) {
     crosshairPrice.hidden = true;
-    sendCandleDetails(null);
     return;
   }
-
-  const plot = chart.getDom(candlePane, 'main')?.getBoundingClientRect();
-  sendCandleDetails({
-    time: candle.timestamp, open: candle.open, high: candle.high, low: candle.low, close: candle.close,
-    onLeft: !plot || x >= plot.width / 2
-  });
 
   const bounds = chart.getDom(paneId, 'main')?.getBoundingClientRect();
   const { value } = chart.convertFromPixel({ y }, { paneId });
@@ -786,15 +927,19 @@ function scheduleCrosshairRefresh() {
 
 window.tradeChart = {
   update(payload) {
+    if (Object.hasOwn(payload, 'scrollPageVertically')) scrollPageVertically = payload.scrollPageVertically;
     if (Object.hasOwn(payload, 'customCrosshair') && customCrosshair !== payload.customCrosshair) {
       customCrosshair = payload.customCrosshair;
       if (!customCrosshair) refreshCrosshair();
       if (!payload.palette) chart.setStyles({
-        candle: { tooltip: { showRule: customCrosshair ? 'none' : 'follow_cross' } },
         crosshair: { horizontal: { text: { show: !customCrosshair } } }
       });
     }
     if (Object.hasOwn(payload, 'referencePrice')) referencePrice = payload.referencePrice;
+    if (Object.hasOwn(payload, 'positionRange')) {
+      positionRange = payload.positionRange;
+      scheduleTimeBands();
+    }
     if (payload.palette) applyPalette(payload.palette);
     if (payload.timezone) {
       chart.setTimezone(payload.timezone);
@@ -802,6 +947,7 @@ window.tradeChart = {
       weekendBounds.clear();
     }
     if (payload.fills) fills = payload.fills;
+    if (payload.fillQuantityLabels) fillQuantityLabels = payload.fillQuantityLabels;
     if (payload.lines) lines = payload.lines;
     if (payload.stopLosses) stopLosses = payload.stopLosses;
     if (Number.isFinite(payload.initialBarSpace)) {
@@ -814,20 +960,37 @@ window.tradeChart = {
       cancelLineDrag();
       const window = payload.window;
       candles = window.bars;
+      hasLaterCandles = window.hasLater;
+      pendingFocusTime = null;
       windowRevision = window.revision;
       const nextPeriod = window.period;
       const symbolChanged = symbol !== window.symbol;
       const samePeriod = period?.id === nextPeriod.id;
       const snapshot = chart.getDataList();
+      if (window.initialRightMarginFraction != null && !symbolChanged && !samePeriod &&
+          snapshot.length > 0 && candles.length > 0) {
+        const previousRange = priceAxis.getRange();
+        if (previousRange.range > 0) {
+          lastPriceRange = { ...previousRange };
+          lastPriceRangeTime = performance.now();
+          priceRangeMotionUntil = lastPriceRangeTime + priceRangeMotionMillis;
+        }
+      }
       const range = chart.getVisibleRange();
+      const liveOffset = window.initialRightMarginFraction != null && !symbolChanged && samePeriod &&
+        snapshot.length > 0 && range.to === snapshot.length
+        ? store.getLastBarRightSideDiffBarCount()
+        : null;
       const focus = !symbolChanged && samePeriod && range.to < snapshot.length - 2
         ? snapshot[Math.floor((range.from + range.to) / 2)]?.timestamp
         : null;
       pendingHistory = null;
       period = nextPeriod;
       if (symbolChanged || !samePeriod) {
+        pendingRightMargin = window.initialRightMarginFraction ?? null;
         saveBarSpace();
         priceDrag = null;
+        pageDrag = null;
         selectLine(null);
         if (customCrosshair) chart.executeAction('onCrosshairChange', null);
         priceAxis.setAutoCalcTickFlag(true);
@@ -842,6 +1005,11 @@ window.tradeChart = {
       if (!samePeriod) chart.setPeriod({ type: period.type, span: period.span });
       else if (!symbolChanged) chart.resetData();
       if (symbolChanged) chart.scrollToRealTime(0);
+      applyRightMarginAfterLayout();
+      if (liveOffset !== null && chart.getDataList().length > 0) {
+        const shift = (store.getLastBarRightSideDiffBarCount() - liveOffset) * chart.getBarSpace().bar;
+        if (shift !== 0) chart.scrollByDistance(shift, 0);
+      }
       if (focus != null && chart.getDataList().length > 0) chart.scrollToTimestamp(focus, 0);
       chart.removeOverlay({ id: draftId });
       tool = null;
@@ -852,19 +1020,14 @@ window.tradeChart = {
       subscription(payload.tick);
       newBar = oldTime !== payload.tick.timestamp;
     }
-    if (payload.window || payload.fills || payload.palette || newBar) paintFills();
+    if (payload.window || payload.fills || payload.fillQuantityLabels || payload.palette || newBar) paintFills();
     if (payload.window || payload.lines || newBar) paintSavedLines();
     if (payload.window || payload.stopLosses || newBar) paintStopLosses();
-    if (payload.window || payload.palette || payload.timezone || newBar) scheduleWeekendAxis();
+    if (payload.window || payload.palette || payload.timezone || newBar) scheduleTimeBands();
     if (Object.hasOwn(payload, 'tool')) chooseTool(payload.tool);
-    if (Number.isFinite(payload.focusTime) && period && chart.getDataList().length > 0) {
-      const target = barOpen(payload.focusTime);
-      if (chart.getDataList().some(bar => bar.timestamp === target)) {
-        resetPriceRangeMotion();
-        chart.scrollToTimestamp(target, 0);
-        const { x } = chart.convertToPixel({ timestamp: target });
-        chart.executeAction('onCrosshairChange', { x, y: 36, paneId: candlePane });
-      }
+    if (Number.isFinite(payload.focusTime)) {
+      pendingFocusTime = payload.focusTime;
+      queueMicrotask(centerReviewFocus);
     }
     scheduleCrosshairRefresh();
   },
@@ -876,23 +1039,23 @@ window.tradeChart = {
     paintSavedLines();
   },
 
-  history(id, bars, hasEarlier) {
+  history(id, bars, hasEarlier, hasLater) {
     if (pendingHistory?.id !== id) return;
     const { callback } = pendingHistory;
     pendingHistory = null;
-    callback(bars, { forward: hasEarlier, backward: false });
+    callback(bars, { forward: hasEarlier, backward: hasLater });
     paintFills();
     paintSavedLines();
     paintStopLosses();
-    scheduleWeekendAxis();
+    scheduleTimeBands();
     scheduleCrosshairRefresh();
   }
 };
 
 for (const action of ['onScroll', 'onZoom', 'onVisibleRangeChange']) {
   chart.subscribeAction(action, () => {
-    if (action === 'onScroll') priceRangeMotionUntil = performance.now() + 260;
-    scheduleWeekendAxis();
+    if (action === 'onScroll') priceRangeMotionUntil = performance.now() + priceRangeMotionMillis;
+    scheduleTimeBands();
     scheduleCrosshairRefresh();
   });
 }
@@ -913,7 +1076,9 @@ for (const event of ['touchstart', 'touchmove', 'touchend', 'touchcancel', 'mous
 }
 new ResizeObserver(() => {
   chart.resize();
-  scheduleWeekendAxis();
+  applyRightMarginAfterLayout();
+  if (pendingFocusTime !== null) queueMicrotask(centerReviewFocus);
+  scheduleTimeBands();
   scheduleCrosshairRefresh();
 }).observe(chartElement);
 send({ type: 'ready' });

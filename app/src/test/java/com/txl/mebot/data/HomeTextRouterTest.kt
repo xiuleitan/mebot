@@ -37,9 +37,10 @@ class HomeTextRouterTest {
         val router = BailianHomeTextRouter(settings, models, ModelHttpTransport { url, key, body, _ ->
             requests++; assertEquals(endpoint, url); assertEquals("test-key", key)
             val json = JSONObject(body)
-            assertEquals("decision-model-preview", json.getString("model"))
-            assertEquals("明天要买菜", json.getString("state")); assertFalse(json.has("messages"))
-            assertFalse(body.contains("image_url")); assertFalse(body.contains("test-key"))
+            assertEquals("decision-model", json.getString("model"))
+            assertEquals(setOf("model", "state", "questions"), json.keys().asSequence().toSet())
+            assertEquals("明天要买菜", json.getString("state"))
+            assertFalse(body.contains("test-key"))
             val question = json.getJSONObject("questions").getJSONObject("bot")
             assertEquals("choice", question.getString("type"))
             val options = question.getJSONObject("criteria")

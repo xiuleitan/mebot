@@ -83,7 +83,19 @@ internal data class MarketQuote(val lastPrice: Double, val changePercent24h: Dou
 
 internal data class MarketMarkPrice(val price: BigDecimal) : MarketUpdate
 
-internal data class TradingHistory(val bars: List<TradingCandle>, val hasEarlier: Boolean)
+internal data class TradingHistory(
+    val bars: List<TradingCandle>,
+    val hasEarlier: Boolean = false,
+    val hasLater: Boolean = false,
+)
+
+internal data class TradingReviewSnapshot(
+    val at: Long,
+    val bars: List<TradingCandle>,
+    val problem: TradingProblem? = null,
+) {
+    fun hasNewerThan(time: Long): Boolean = bars.lastOrNull()?.time?.let { it > time } == true
+}
 
 internal data class TradingHistorySummary(val netPnl: BigDecimal, val winRatePercent: Double?)
 

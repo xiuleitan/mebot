@@ -16,7 +16,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.txl.mebot.MebotApplication
-import com.txl.mebot.data.local.HomeRoutingSettingsEntity
+import com.txl.mebot.data.home.HomeDecisionModelId
 import com.txl.mebot.ui.archive.archiveActivity
 import com.txl.mebot.ui.schedule.scheduleColors
 import kotlinx.coroutines.*
@@ -61,7 +61,7 @@ internal fun HomeRoutingSettingsEntry() {
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp), color = colors.surface) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("首页决策模型", color = colors.ink, fontSize = 18.sp)
-            Text("decision-model-preview", color = colors.secondary, fontSize = 14.sp)
+            Text(HomeDecisionModelId, color = colors.secondary, fontSize = 14.sp)
             Text("只判断本次输入文字的目标 Bot，沿用已保存的百炼 API Key。", color = colors.secondary, fontSize = 12.sp)
             OutlinedTextField(state.endpoint, model::change, Modifier.fillMaxWidth(), enabled = state.loaded && !state.busy,
                 label = { Text("System One 接口地址") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))

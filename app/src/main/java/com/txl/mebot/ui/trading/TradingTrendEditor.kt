@@ -34,6 +34,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -58,7 +59,12 @@ internal fun TradingTrendButton(
 ) {
     val colors = MaterialTheme.colorScheme
     val direction = state?.getOrNull()?.direction
-    val accent = direction?.accentColor()
+    val (background, foreground) = when (direction) {
+        TradingTrendDirection.BULLISH -> Color(0xFF39FF14) to TradingBackground
+        TradingTrendDirection.BEARISH -> Color(0xFFFF4057) to TradingBackground
+        TradingTrendDirection.SIDEWAYS -> lerp(TradingChartBackground, colors.primary, 0.28f) to colors.onSurface
+        null -> colors.surfaceVariant to colors.onSurface
+    }
     val label = when {
         state == null -> R.string.trading_trend_loading
         state.isFailure -> R.string.trading_trend_read_failed
@@ -71,8 +77,8 @@ internal fun TradingTrendButton(
             enabled = state?.isSuccess == true,
             modifier = modifier,
             shape = RoundedCornerShape(6.dp),
-            color = accent?.let { lerp(TradingChartBackground, it, 0.28f) } ?: colors.surfaceVariant,
-            contentColor = colors.onSurface,
+            color = background,
+            contentColor = foreground,
         ) {
             Box(contentAlignment = Alignment.CenterStart) {
                 Text(

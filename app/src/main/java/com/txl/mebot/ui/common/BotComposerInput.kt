@@ -43,6 +43,7 @@ internal fun BotComposerInput(
     hasPendingMedia: Boolean, modifier: Modifier = Modifier, placeholder: String? = null,
     pendingMedia: @Composable () -> Unit = {},
     inputField: (@Composable (Modifier, () -> Unit, () -> Unit) -> Unit)? = null,
+    primaryButton: (@Composable (Modifier, () -> Unit) -> Unit)? = null,
 ) {
     val colors = scheduleColors()
     val palette = scheduleChatColors()
@@ -79,8 +80,10 @@ internal fun BotComposerInput(
                             inner()
                         }
                     })
-                IconButton(onClick = { send() }, enabled = canSend && !sending,
-                    modifier = Modifier.size(48.dp).shadow(2.dp, CircleShape).border(1.dp, border, CircleShape),
+                val primaryModifier = Modifier.size(48.dp).shadow(2.dp, CircleShape).border(1.dp, border, CircleShape)
+                if (primaryButton != null) primaryButton(primaryModifier, send)
+                else IconButton(onClick = { send() }, enabled = canSend && !sending,
+                    modifier = primaryModifier,
                     shape = CircleShape, colors = buttonColors) {
                     Icon(painterResource(R.drawable.ic_send), stringResource(R.string.send_message), Modifier.size(24.dp))
                 }

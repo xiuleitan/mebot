@@ -1,5 +1,10 @@
 package com.txl.mebot.ui.trading
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -30,7 +35,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -38,7 +45,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathMeasure
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -74,8 +89,94 @@ import java.time.format.TextStyle
 import java.util.Locale
 import kotlinx.coroutines.launch
 
+private val PositionCardColor = Color(0xFF2C2D30)
+private val PositionCardCorner = 8.dp
+private val PositionBorderGold = Color(0xFFFFC45C)
+private val PositionBorderMint = Color(0xFFA4E6CC)
+private val PositionBorderLight = Color(0xFFFFF0BC)
+
 @Composable
 internal fun TradingPositionCard(
+    contract: TradingContract,
+    details: TradingPositionDetails,
+    plan: TradingPositionPlan,
+    markPrice: BigDecimal?,
+    openingReason: String?,
+    editorFocus: TradingReasonEditorFocus,
+    animateBorder: Boolean = true,
+    onSaveOpeningReason: (String, (Boolean) -> Unit) -> Unit,
+    onClick: () -> Unit,
+) {
+    val borderTravel = if (animateBorder) {
+        rememberInfiniteTransition(label = "position border").animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(durationMillis = 4_800, easing = LinearEasing)),
+            label = "position border highlight",
+        )
+    } else null
+    var draftPosition by remember { mutableStateOf(Triple(details.key, details.snapshotKey, details.key)) }
+    val (previousKey, previousSnapshot, draftKey) = draftPosition
+    // Keep the draft when this snapshot is linked to its opening fill.
+    val editorKey = if (previousKey == details.key || previousSnapshot == details.snapshotKey) draftKey else details.key
+    SideEffect { draftPosition = Triple(details.key, details.snapshotKey, editorKey) }
+
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp).drawWithCache {
+            val corner = PositionCardCorner.toPx()
+            val thickness = 1.5.dp.toPx()
+            val inset = thickness / 2f
+            val outline = Path().apply {
+                addRoundRect(
+                    RoundRect(
+                        Rect(inset, inset, size.width - inset, size.height - inset),
+                        CornerRadius(corner - inset),
+                    ),
+                )
+            }
+            val measure = PathMeasure().apply { setPath(outline, forceClosed = true) }
+            val highlight = Path()
+            val highlightLength = minOf(80.dp.toPx(), measure.length * 0.16f)
+            val borderStroke = Stroke(width = thickness, cap = StrokeCap.Round)
+            onDrawBehind {
+                drawRoundRect(PositionCardColor, cornerRadius = CornerRadius(corner))
+                drawPath(outline, PositionBorderGold, style = borderStroke)
+                if (borderTravel != null && highlightLength > 0f) {
+                    val end = borderTravel.value * measure.length % measure.length
+                    measure.copyBorderHighlight(highlight, end, highlightLength)
+                    drawPath(highlight, PositionBorderMint, style = borderStroke)
+                    measure.copyBorderHighlight(highlight, end, highlightLength * 0.38f)
+                    drawPath(highlight, PositionBorderLight, style = borderStroke)
+                }
+            }
+        },
+    ) {
+        Box(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp),
+        ) {
+            key(editorKey) {
+                TradingPositionReasonEditor(
+                    R.string.trading_position_opening_reason, openingReason, editorFocus, onSave = onSaveOpeningReason,
+                )
+            }
+        }
+        TradingPositionCardBody(contract, details, plan, markPrice, onClick)
+    }
+}
+
+private fun PathMeasure.copyBorderHighlight(path: Path, end: Float, distance: Float) {
+    path.reset()
+    val start = end - distance
+    if (start < 0f) {
+        getSegment(length + start, length, path, startWithMoveTo = true)
+        getSegment(0f, end, path, startWithMoveTo = true)
+    } else {
+        getSegment(start, end, path, startWithMoveTo = true)
+    }
+}
+
+@Composable
+private fun TradingPositionCardBody(
     contract: TradingContract,
     details: TradingPositionDetails,
     plan: TradingPositionPlan,
@@ -102,12 +203,11 @@ internal fun TradingPositionCard(
     val risk = metrics.riskMultiple?.let { (if (it.signum() > 0) "+" else "") + it.toPlainString() + "R" } ?: "—"
 
     Surface(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+        modifier = Modifier.fillMaxWidth(),
         onClick = hapticAction(onClick),
-        shape = RoundedCornerShape(8.dp),
-        color = Color(0xFF23272F),
+        shape = RoundedCornerShape(bottomEnd = PositionCardCorner, bottomStart = PositionCardCorner),
+        color = Color.Transparent,
         contentColor = colors.onSurface,
-        border = BorderStroke(1.dp, colors.outlineVariant),
     ) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(

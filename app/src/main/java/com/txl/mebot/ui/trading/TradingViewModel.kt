@@ -10,6 +10,7 @@ import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.txl.mebot.MebotApplication
+import com.txl.mebot.R
 import com.txl.mebot.data.local.TradingCandle
 import com.txl.mebot.data.local.TradingClosedPosition
 import com.txl.mebot.data.local.TradingFill
@@ -31,7 +32,9 @@ import com.txl.mebot.data.trading.TradingPoint
 import com.txl.mebot.data.trading.TradingPositionDetails
 import com.txl.mebot.data.trading.TradingPositionKey
 import com.txl.mebot.data.trading.TradingPositionPlan
+import com.txl.mebot.data.trading.TradingPositionReasons
 import com.txl.mebot.data.trading.TradingProblem
+import com.txl.mebot.data.trading.TradingReviewSnapshot
 import com.txl.mebot.data.trading.TradingTrend
 import com.txl.mebot.data.trading.TradingTrendDirection
 import com.txl.mebot.data.trading.TradingWatchlistEntry
@@ -44,8 +47,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -63,21 +66,27 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 
 private const val OnlyCurrentPositionPreference = "only_current_position"
 private const val ChartBarSpacePreference = "chart_bar_space"
+private const val WatchlistTitlePreference = "watchlist_title"
 private const val DefaultChartBarSpace = 6f
 private const val PushCheckIntervalMillis = 3 * 60_000L
 private const val PushCheckMinSpacingMillis = 20_000L
+private const val PushRegistrationTimeoutMillis = 30_000L
 // The bundled KLineChart accepts spacing between 1 and 50 CSS pixels.
 private val ChartBarSpaceRange = 1f..50f
 
 internal enum class TradingPushStatus {
-    CHECKING, CONNECTED, OFFLINE, UNCONFIRMED, NOT_CONFIGURED,
+    CHECKING, CONNECTED, OFFLINE, UNCONFIRMED, NOT_CONFIGURED;
+
+    val canRetry: Boolean
+        get() = this == CONNECTED || this == OFFLINE || this == UNCONFIRMED
 }
 
 private fun ConnectivityManager.observeDefaultNetwork(): Flow<Network?> = callbackFlow<Unit> {
@@ -93,8 +102,10 @@ private fun ConnectivityManager.observeDefaultNetwork(): Flow<Network?> = callba
 internal data class TradingState(
     val contract: TradingContract = TradingContract.BTC,
     val interval: TradingInterval = TradingInterval.M15,
+    val pendingInterval: TradingInterval? = null,
     val bars: List<TradingCandle> = emptyList(),
     val tick: TradingCandle? = null,
+    val previousIntervalPrice: Double? = null,
     val quote: MarketQuote? = null,
     val markPrice: BigDecimal? = null,
     val loading: Boolean = true,
@@ -114,7 +125,10 @@ internal data class TradingState(
     val onlyCurrentPosition: Boolean = false,
     val lines: List<TradingLine> = emptyList(),
     val notice: String? = null,
-)
+) {
+    val displayPrice: Double?
+        get() = tick?.close ?: previousIntervalPrice ?: quote?.lastPrice ?: bars.lastOrNull()?.close
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class TradingViewModel(application: Application) : AndroidViewModel(application) {
@@ -141,8 +155,11 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
 
     private val mutablePushStatus = MutableStateFlow(TradingPushStatus.CHECKING)
     val pushStatus = mutablePushStatus.asStateFlow()
+    private val pushRetries = Channel<Unit>(Channel.CONFLATED)
     private var lastPushCheckAt: Long? = null
     private val display = application.getSharedPreferences("trading_display", Context.MODE_PRIVATE)
+    private val mutableWatchlistTitle = MutableStateFlow(display.getString(WatchlistTitlePreference, null))
+    val watchlistTitle = mutableWatchlistTitle.asStateFlow()
     private val watchlistColorPreferences = TradingWatchlistColorPreferences(display)
     val watchlistColorOverrides = watchlistColorPreferences.overrides
     val chartBarSpace: Float
@@ -150,23 +167,25 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
             .takeIf { it in ChartBarSpaceRange } ?: DefaultChartBarSpace
     private val mutable = MutableStateFlow(TradingState(
         contract = TradingContract.defaults.firstOrNull { it.symbol == display.getString("contract", null) } ?: TradingContract.BTC,
-        interval = TradingInterval.entries.firstOrNull { it.apiValue == display.getString("interval", null) } ?: TradingInterval.M15,
+        interval = when (val saved = display.getString("interval", null)) {
+            TradingInterval.MONTH1.apiValue -> TradingInterval.W1
+            else -> MainChartIntervals.firstOrNull { it.apiValue == saved } ?: TradingInterval.M15
+        },
         onlyCurrentPosition = display.getBoolean(OnlyCurrentPositionPreference, false),
     ))
     val state = mutable.asStateFlow()
     private val contractChoices = MutableStateFlow(TradingContract.defaults.map { TradingWatchlistEntry(it) })
     val watchlist = contractChoices.asStateFlow()
-    private val mutableQuotes = MutableStateFlow<Map<TradingContract, MarketQuote>>(emptyMap())
+    private val mutableQuotes = MutableStateFlow<Map<String, MarketQuote>>(emptyMap())
     val contractQuotes = mutableQuotes.asStateFlow()
     val connectionConfiguration = repository.connectionConfigured
         .map { Result.success(it) }
         .catch { emit(Result.failure(it)) }
     private var visible = false
     private var watchlistVisible = false
-    private val nextQuoteRefresh = mutableMapOf<TradingContract, Long>()
-    private var quoteRetryAfter = 0L
-    private val quotePermits = Semaphore(4)
+    private var watchlistQuoteUpdatedAt = 0L
     private var marketJob: Job? = null
+    private var intervalJob: Job? = null
     private var watchlistJob: Job? = null
     private var contractChoicesJob: Job? = null
     private var localJob: Job? = null
@@ -177,6 +196,7 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
     private var connectionJob: Job? = null
     private val fillFrom = MutableStateFlow<Long?>(null)
     private val historyLimit = MutableStateFlow(POSITION_HISTORY_PAGE)
+    private val positionReasonWrites = Mutex()
 
     private fun observeContract() {
         localJob?.cancel()
@@ -257,27 +277,46 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
             .catch { mutablePushStatus.value = TradingPushStatus.UNCONFIRMED }
             .collectLatest { (device, network) ->
                 if (device == null || network == null) {
+                    pushRetries.tryReceive()
                     mutablePushStatus.value =
                         if (device == null) TradingPushStatus.NOT_CONFIGURED else TradingPushStatus.OFFLINE
                     return@collectLatest
                 }
-                mutablePushStatus.value = TradingPushStatus.CHECKING
+                var refreshRegistration = pushRetries.tryReceive().isSuccess
                 while (isActive) {
-                    lastPushCheckAt?.let { last ->
-                        delay((last + PushCheckMinSpacingMillis - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
-                    }
-                    lastPushCheckAt = SystemClock.elapsedRealtime()
+                    mutablePushStatus.value = TradingPushStatus.CHECKING
                     val received = try {
-                        priceAlerts.verifyPush(device)
+                        val ready = !refreshRegistration || withTimeoutOrNull(PushRegistrationTimeoutMillis) {
+                            priceAlerts.refreshPushRegistration(device)
+                        } == true
+                        if (ready) {
+                            lastPushCheckAt?.let { last ->
+                                delay((last + PushCheckMinSpacingMillis - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+                            }
+                            lastPushCheckAt = SystemClock.elapsedRealtime()
+                            priceAlerts.verifyPush(device)
+                        } else false
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
                         false
                     }
                     mutablePushStatus.value = if (received) TradingPushStatus.CONNECTED else TradingPushStatus.UNCONFIRMED
-                    delay(PushCheckIntervalMillis)
+                    refreshRegistration = withTimeoutOrNull(PushCheckIntervalMillis) { pushRetries.receive() } != null
                 }
             }
+    }
+
+    fun retryPushConnection() {
+        if (!visible || !mutablePushStatus.value.canRetry) return
+        val connectivity = getApplication<Application>().getSystemService(ConnectivityManager::class.java)
+        if (connectivity?.activeNetwork == null) {
+            mutablePushStatus.value = TradingPushStatus.OFFLINE
+            return
+        }
+        mutablePushStatus.value = TradingPushStatus.CHECKING
+        pushRetries.trySend(Unit)
+        if (pushStatusJob?.isActive != true) pushStatusJob = monitorPushStatus()
     }
 
     private suspend fun <T> collectLocal(
@@ -303,6 +342,7 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
             localJob?.cancel()
             chartContextJob?.cancel()
             pushStatusJob?.cancel()
+            pushRetries.tryReceive()
             marketJob?.cancel()
             fearGreedJob?.cancel()
             accountJob?.cancel()
@@ -386,12 +426,13 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
     }
 
     private fun resetContract(contract: TradingContract) {
+        intervalJob?.cancel()
         fillFrom.value = null
         historyLimit.value = POSITION_HISTORY_PAGE
         update {
             TradingState(
                 contract = contract,
-                interval = it.interval,
+                interval = it.pendingInterval ?: it.interval,
                 fearGreed = it.fearGreed,
                 trend = it.trend,
                 note = it.note,
@@ -406,6 +447,12 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
         if (state.value.hasMoreClosedPositions) historyLimit.update { it + POSITION_HISTORY_PAGE }
     }
 
+    fun saveWatchlistTitle(title: String) {
+        val customTitle = title.takeUnless(String::isBlank)
+        display.edit { putString(WatchlistTitlePreference, customTitle) }
+        mutableWatchlistTitle.value = customTitle
+    }
+
     fun setWatchlistVisible(isVisible: Boolean) {
         if (watchlistVisible == isVisible) return
         watchlistVisible = isVisible
@@ -414,54 +461,59 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
 
     private fun startWatchlist() {
         if (!visible || !watchlistVisible || watchlistJob?.isActive == true) return
+        val previous = watchlistJob
         watchlistJob = viewModelScope.launch {
-            val expiry = SystemClock.elapsedRealtime() - 60_000L
-            mutableQuotes.update { it.filterKeys { contract -> (nextQuoteRefresh[contract] ?: 0L) >= expiry } }
-            contractChoices.map { entries -> entries.mapTo(mutableSetOf()) { it.contract } }
+            previous?.join()
+            if (SystemClock.elapsedRealtime() - watchlistQuoteUpdatedAt >= 60_000L) mutableQuotes.value = emptyMap()
+            contractChoices.map { entries -> entries.mapTo(mutableSetOf()) { it.contract.symbol } }
                 .distinctUntilChanged()
-                .collectLatest { contracts ->
-                    nextQuoteRefresh.keys.retainAll(contracts)
-                    mutableQuotes.update { it.filterKeys(contracts::contains) }
-                    if (contracts.isEmpty()) return@collectLatest
-                    while (isActive) {
-                        val next = contracts.minOf { nextQuoteRefresh[it] ?: 0L }
-                        delay((maxOf(next, quoteRetryAfter) - SystemClock.elapsedRealtime()).coerceAtLeast(0))
-                        val now = SystemClock.elapsedRealtime()
-                        refreshQuotes(contracts.filter { (nextQuoteRefresh[it] ?: 0L) <= now })
+                .collectLatest { symbols ->
+                    mutableQuotes.update { it.filterKeys(symbols::contains) }
+                    repository.watchlistQuotes(symbols).collect { quotes ->
+                        if (quotes.isNotEmpty()) watchlistQuoteUpdatedAt = SystemClock.elapsedRealtime()
+                        mutableQuotes.update { it + quotes }
                     }
                 }
-        }
-    }
-
-    private suspend fun refreshQuotes(contracts: List<TradingContract>) {
-        coroutineScope {
-            contracts.map { contract ->
-                async {
-                    quotePermits.withPermit {
-                        if (SystemClock.elapsedRealtime() < quoteRetryAfter) return@withPermit
-                        try {
-                            val quote = repository.quote(contract)
-                            mutableQuotes.update { it + (contract to quote) }
-                        } catch (error: Exception) {
-                            val problem = error.tradingProblem()
-                            mutableQuotes.update { it - contract }
-                            if (problem == TradingProblem.RATE_LIMIT) {
-                                quoteRetryAfter = SystemClock.elapsedRealtime() + 60_000L
-                            }
-                        }
-                        nextQuoteRefresh[contract] = SystemClock.elapsedRealtime() + 15_000L
-                    }
-                }
-            }.awaitAll()
         }
     }
 
     fun selectInterval(interval: TradingInterval) {
-        if (state.value.interval == interval) return
-        display.edit().putString("interval", interval.apiValue).apply()
-        fillFrom.value = null
-        update { it.copy(interval = interval, bars = emptyList(), fills = emptyList(), tick = null, loading = true, marketProblem = null) }
-        if (visible) startMarket()
+        if (interval !in MainChartIntervals) return
+        val current = state.value
+        if ((current.pendingInterval ?: current.interval) == interval) return
+        intervalJob?.cancel()
+        display.edit { putString("interval", interval.apiValue) }
+        if (interval == current.interval || !visible) {
+            update { it.copy(interval = interval, pendingInterval = null) }
+            return
+        }
+
+        update { it.copy(pendingInterval = interval) }
+        intervalJob = viewModelScope.launch {
+            val (bars, problem) = repository.intervalCandles(current.contract, interval)
+            val loaded = state.value
+            if (!isActive || !visible || loaded.contract != current.contract || loaded.pendingInterval != interval) {
+                return@launch
+            }
+            if (bars.isEmpty()) {
+                val message = getApplication<Application>().getString(
+                    R.string.trading_interval_load_failed, interval.label, (problem ?: TradingProblem.RESPONSE).message,
+                )
+                display.edit { putString("interval", loaded.interval.apiValue) }
+                update { it.copy(pendingInterval = null, notice = message) }
+                return@launch
+            }
+
+            fillFrom.value = bars.first().time
+            update {
+                it.copy(
+                    interval = interval, pendingInterval = null, bars = bars, tick = null,
+                    previousIntervalPrice = it.tick?.close ?: it.previousIntervalPrice,
+                    loading = false, marketProblem = problem,
+                )
+            }
+            startMarket(initialCandlesLoaded = true)
+        }
     }
 
     fun toggleFillScope() {
@@ -488,13 +540,13 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
-    private fun startMarket() {
+    private fun startMarket(initialCandlesLoaded: Boolean = false) {
         val previous = marketJob
         previous?.cancel()
         val (contract, interval) = state.value
         marketJob = viewModelScope.launch {
             previous?.join()
-            if (state.value.bars.isEmpty()) {
+            if (!initialCandlesLoaded && state.value.bars.isEmpty()) {
                 try {
                     val cached = repository.cachedCandles(contract, interval)
                     showBars(contract, interval, cached, fresh = false)
@@ -503,24 +555,30 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
                 }
             }
             var retryMillis = 2_000L
+            var refreshCandles = !initialCandlesLoaded
             while (isActive) {
-                try {
-                    val bars = repository.recent(contract, interval)
-                    showBars(contract, interval, bars, fresh = true)
-                } catch (error: Exception) {
-                    val problem = error.tradingProblem()
-                    update { it.copy(loading = false, marketProblem = problem) }
+                if (refreshCandles) {
+                    try {
+                        val bars = repository.recent(contract, interval)
+                        showBars(contract, interval, bars, fresh = true)
+                    } catch (error: Exception) {
+                        val problem = error.tradingProblem()
+                        update { it.copy(loading = false, marketProblem = problem) }
+                    }
                 }
+                refreshCandles = true
                 try {
                     repository.market(contract, interval).collect { market ->
                         if (!showsMarket(contract, interval)) return@collect
                         retryMillis = 2_000L
                         when (market) {
-                            is MarketQuote -> update { it.copy(quote = market) }
+                            is MarketQuote -> update { it.copy(quote = market, previousIntervalPrice = null) }
                             is MarketMarkPrice -> update { it.copy(markPrice = market.price) }
                             is MarketTick -> {
                                 if (fillFrom.value == null) fillFrom.value = market.candle.time
-                                update { it.copy(tick = market.candle, loading = false, marketProblem = null) }
+                                update {
+                                    it.copy(tick = market.candle, previousIntervalPrice = null, loading = false, marketProblem = null)
+                                }
                                 repository.rememberClose(market)
                             }
                         }
@@ -545,10 +603,17 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
-    suspend fun positionReview(position: TradingClosedPosition) = repository.positionReview(position)
+    suspend fun positionReview(position: TradingClosedPosition) =
+        positionReasonWrites.withLock { repository.positionReview(position) }
 
-    suspend fun candlesForReview(contract: TradingContract, interval: TradingInterval, at: Long) =
-        repository.candlesForReview(contract, interval, at)
+    suspend fun reviewSnapshot(contract: TradingContract, interval: TradingInterval, at: Long) =
+        repository.reviewSnapshot(contract, interval, at)
+
+    suspend fun candlesForReview(contract: TradingContract, interval: TradingInterval, focus: Long, snapshot: TradingReviewSnapshot) =
+        repository.candlesForReview(contract, interval, focus, snapshot)
+
+    suspend fun laterReviewCandles(contract: TradingContract, interval: TradingInterval, after: Long, snapshot: TradingReviewSnapshot) =
+        repository.laterReviewCandles(contract, interval, after, snapshot)
 
     suspend fun older(contract: TradingContract, interval: TradingInterval, before: Long, mainChart: Boolean = false): TradingHistory = try {
         repository.earlier(contract, interval, before).also { history ->
@@ -647,6 +712,30 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
     suspend fun savePositionPlan(key: TradingPositionKey, stopLoss: String, takeProfit: String): Boolean = save {
         check(state.value.positions.orEmpty().any { it.key == key })
         repository.savePositionPlan(key, stopLoss, takeProfit)
+    }
+
+    fun saveOpeningReason(
+        position: TradingPositionDetails,
+        reason: String,
+        onSaved: (Boolean) -> Unit,
+    ) = savePositionReason(onSaved) {
+        val current = state.value.positions.orEmpty().firstOrNull {
+            it.openingFill != null && (it.key == position.key || it.snapshotKey == position.snapshotKey)
+        }
+        val target = current ?: position
+        repository.savePositionReasons(
+            target.key, TradingPositionReasons(opening = reason),
+            verifiedPosition = target.openingFill?.let { it.time..target.position.updatedAt },
+        )
+    }
+
+    fun saveClosedPositionReason(position: TradingClosedPosition, reason: String, onSaved: (Boolean) -> Unit) =
+        savePositionReason(onSaved) { repository.saveClosedPositionReason(position, reason) }
+
+    private fun savePositionReason(onSaved: (Boolean) -> Unit, write: suspend () -> Unit) {
+        viewModelScope.launch {
+            onSaved(positionReasonWrites.withLock { save(write) })
+        }
     }
 
     suspend fun setPositionAlert(key: TradingPositionKey, choice: PositionAlertChoice, stopLoss: String) =

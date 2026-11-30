@@ -23,6 +23,7 @@ import com.txl.mebot.data.reminders.AlarmTonePlayer
 
 class TradingAlertRingingService : Service() {
     private val visibility get() = (application as MebotApplication).tradingAlertVisibility
+    private val vibration by lazy { TradingAlertVibration(this) }
     private var player: AlarmTonePlayer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var ringingNotice: TradingAlertNotice? = null
@@ -89,6 +90,9 @@ class TradingAlertRingingService : Service() {
                     "android.resource://$packageName/${R.raw.schedule_alarm_fallback}".toUri(),
                 ).filterNotNull(),
                 durationMillis = received.durationMillis,
+                onStarted = {
+                    if (player === alarm && !alarm.isClosed) vibration.start()
+                },
             ) {
                 if (player === alarm) finish()
             }
@@ -109,6 +113,7 @@ class TradingAlertRingingService : Service() {
     private fun releasePlayback() {
         player?.stop()
         player = null
+        vibration.stop()
         wakeLock?.takeIf { it.isHeld }?.release()
         wakeLock = null
     }

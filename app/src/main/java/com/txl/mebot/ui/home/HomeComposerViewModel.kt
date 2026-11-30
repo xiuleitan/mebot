@@ -9,7 +9,6 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.txl.mebot.MebotApplication
-import com.txl.mebot.data.home.HomeComposerRepository
 import com.txl.mebot.data.home.*
 import com.txl.mebot.data.local.HomeComposerAttachment
 import com.txl.mebot.data.local.HomeDispatchEntity
@@ -28,40 +27,35 @@ data class HomeComposerState(
     val importingIndex: Int = 0, val importingTotal: Int = 0,
     val loadFailed: Boolean = false, val saveFailed: Boolean = false,
     val failure: AttachmentFailure? = null, val notice: String? = null,
-    val manualBot: Boolean = false,
     val deciding: Boolean = false, val routeError: String? = null,
     val dispatching: Boolean = false, val activeTask: HomeDispatchEntity? = null,
 ) {
     val editable: Boolean get() = loaded && !loadFailed && !dispatching && activeTask == null
     val mention: HomeBotMention get() = HomeBotMention.parse(input)
     val selectedBot: HomeBot? get() = mention.bot
-    val canSend: Boolean get() = editable && !busy && mention.body.isNotBlank() && selectedBot != null && !deciding
+    private val canAct: Boolean get() = editable && !busy && !deciding && mention.body.isNotBlank()
+    val canDecide: Boolean get() = canAct && selectedBot == null
+    val canSend: Boolean get() = canAct && selectedBot != null
 }
 
 /** 首页拥有自己的输入草稿；选择器不借用日程会话，也不执行 Bot 业务。 */
 class HomeComposerViewModel internal constructor(app: Application, private val saved: SavedStateHandle,
     private val repository: HomeComposerRepository, private val router: HomeTextRouter? = null,
-    private val dispatcher: HomeDispatchCoordinator? = null, private val settings: HomeRoutingSettings? = null) : AndroidViewModel(app) {
+    private val dispatcher: HomeDispatchCoordinator? = null) : AndroidViewModel(app) {
     constructor(app: Application, saved: SavedStateHandle) : this(app, saved, (app as MebotApplication).container.homeComposer,
-        app.container.homeTextRouter, app.container.homeDispatch, app.container.homeRoutingSettings)
+        app.container.homeTextRouter, app.container.homeDispatch)
     private val mutable = MutableStateFlow(HomeComposerState())
     val state = mutable.asStateFlow()
     private val writes = Mutex()
-    private var debounce: Job? = null
+    private var draftSave: Job? = null
     private var observation: Job? = null
     private var storedText = ""
     private var decision: Job? = null
     private var decisionGeneration = 0L
-    private var routeSuppressed = false
-    init {
-        load()
-        settings?.let { config -> viewModelScope.launch {
-            config.read()
-            config.observe().drop(1).collect { if (state.value.loaded) decide() }
-        } }
-    }
+    init { load() }
     private fun load() {
         observation?.cancel()
+        cancelDecision()
         observation = viewModelScope.launch {
             try {
                 val draft = repository.read()
@@ -73,15 +67,14 @@ class HomeComposerViewModel internal constructor(app: Application, private val s
                 val input = restored ?: draft.inputText
                 val migratedInput = if (manual != null && !HomeBotMention.parse(input).hasMention)
                     HomeBotMention.parse(input).withBot(manual) else input
-                routeSuppressed = saved.get<Boolean>(SUPPRESS_ROUTE) == true &&
-                    saved.get<String>(SUPPRESS_BODY) == HomeBotMention.parse(input).body
                 val active = dispatcher?.active()
                 mutable.update { it.copy(input = migratedInput, revision = draft.revision,
-                    loaded = false, loadFailed = false, manualBot = manual != null, activeTask = active) }
+                    loaded = false, loadFailed = false, deciding = false, routeError = null, activeTask = active) }
+                if (migratedInput != input) updateDraft(migratedInput)
                 repository.observeAttachments().collect { items ->
                     val first = !mutable.value.loaded
                     mutable.update { it.copy(items = items, loaded = true, loadFailed = false) }
-                    if (first) { if (restored != null || migratedInput != draft.inputText) savePendingInput(); decide() }
+                    if (first && (restored != null || migratedInput != draft.inputText)) savePendingInput()
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { mutable.update { it.copy(loadFailed = true) } }
@@ -91,22 +84,26 @@ class HomeComposerViewModel internal constructor(app: Application, private val s
         if (!state.value.editable || text == state.value.input) return
         val before = state.value.mention
         val after = HomeBotMention.parse(text)
-        val bodyChanged = before.body != after.body
-        decisionGeneration++; decision?.cancel()
-        routeSuppressed = !bodyChanged
-        saved[SUPPRESS_ROUTE] = routeSuppressed
-        if (routeSuppressed) saved[SUPPRESS_BODY] = after.body else saved.remove<String>(SUPPRESS_BODY)
-        saved.remove<String>(BOT)
-        saved[BOT_REVISION] = state.value.revision
+        cancelDecision()
+        // 沿用的标记只对应旧正文。显式换成另一个标记仍是一次手动选择。
+        val input = if (before.bot != null && before.bot == after.bot && before.body != after.body) {
+            // 使用现有空标记语法保留正文开头的 @，避免把它解释成已选的 Bot。
+            if (after.body.startsWith('@')) "@ ${after.body}" else after.body
+        } else text
+        updateDraft(input)
+        draftSave?.cancel()
+        draftSave = viewModelScope.launch { delay(180); writes.withLock { flushInput() } }
+    }
+
+    private fun updateDraft(text: String) {
         saved[INPUT] = text
         saved[REVISION] = state.value.revision
-        mutable.update { it.copy(input = text, manualBot = !bodyChanged && after.bot != null, deciding = false, routeError = null) }
-        debounce?.cancel()
-        debounce = viewModelScope.launch { delay(180); writes.withLock { flushInput() } }
-        if (bodyChanged) decide(force = true)
+        saved.remove<String>(BOT)
+        saved.remove<Long>(BOT_REVISION)
+        mutable.update { it.copy(input = text, deciding = false, routeError = null) }
     }
     fun savePendingInput(): Job {
-        debounce?.cancel()
+        draftSave?.cancel()
         return viewModelScope.launch { writes.withLock { flushInput() } }
     }
     private suspend fun flushInput(): Boolean = withContext(NonCancellable) {
@@ -116,14 +113,13 @@ class HomeComposerViewModel internal constructor(app: Application, private val s
             saved.remove<String>(INPUT); saved.remove<Long>(REVISION)
             return@withContext true
         }
-        // 开始写入后一起提交 revision 和界面状态；下一次打字取消 debounce 不能丢掉已提交的版本。
+        // 开始写入后一起提交 revision 和界面状态；取消待执行的草稿保存不能丢掉已提交的版本。
         try {
             val result = repository.saveInput(before.input, before.revision)
             storedText = result.inputText
             mutable.update { it.copy(revision = result.revision, saveFailed = false) }
             if (state.value.input == result.inputText) { saved.remove<String>(INPUT); saved.remove<Long>(REVISION) }
             else saved[REVISION] = result.revision
-            saved[BOT_REVISION] = result.revision
             true
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { mutable.update { it.copy(saveFailed = true) }; false }
@@ -208,47 +204,48 @@ class HomeComposerViewModel internal constructor(app: Application, private val s
     fun report(failure: AttachmentFailure) { mutable.update { it.copy(failure = failure) } }
     fun chooseBot(bot: HomeBot) {
         if (!state.value.editable) return
-        decisionGeneration++; decision?.cancel()
-        routeSuppressed = true; saved[SUPPRESS_ROUTE] = true
-        saved[SUPPRESS_BODY] = state.value.mention.body
-        saved[BOT] = bot.id; saved[BOT_REVISION] = state.value.revision
-        mutable.update { it.copy(input = it.mention.withBot(bot), manualBot = true, deciding = false, routeError = null) }
-        saved[INPUT] = state.value.input; saved[REVISION] = state.value.revision
+        cancelDecision()
+        updateDraft(state.value.mention.withBot(bot))
         savePendingInput()
     }
-    fun decide() = decide(force = false)
-    private fun decide(force: Boolean) {
-        if (state.value.activeTask != null || state.value.dispatching || !state.value.loaded) return
-        if (!force && (routeSuppressed || state.value.selectedBot != null)) return
-        val generation = ++decisionGeneration
+
+    private fun cancelDecision() {
+        decisionGeneration++
         decision?.cancel()
-        val text = state.value.mention.body
-        mutable.update { it.copy(manualBot = false, deciding = text.isNotBlank() && router != null, routeError = null) }
-        if (text.isBlank() || router == null) return
+        decision = null
+    }
+
+    fun decide() {
+        val before = state.value
+        val client = router ?: return
+        if (!before.canDecide) return
+        val generation = ++decisionGeneration
+        val text = before.mention.body
+        mutable.update { it.copy(deciding = true, routeError = null) }
         decision = viewModelScope.launch {
-            // 每次文字变化都重新计时；连续 1.5 秒未变化才发起一次判断。
-            delay(1_500)
             try {
-                val bot = router.choose(text)
-                if (decisionGeneration == generation && state.value.mention.body == text && state.value.activeTask == null) {
-                    mutable.update { it.copy(input = it.mention.withBot(bot), deciding = false, routeError = null) }
-                    saved[INPUT] = state.value.input; saved[REVISION] = state.value.revision
+                val bot = client.choose(text)
+                val current = state.value
+                if (decisionGeneration == generation && current.editable && current.mention.body == text) {
+                    updateDraft(current.mention.withBot(bot))
                     savePendingInput()
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) { if (decisionGeneration == generation) {
-                mutable.update { it.copy(input = it.mention.body, deciding = false,
-                    routeError = (error as? HomeRouteFailure)?.userMessage ?: "暂时无法判断，可手动输入 @Bot") }
-                saved[INPUT] = state.value.input; saved[REVISION] = state.value.revision
-                savePendingInput()
-            } }
+            catch (error: Exception) {
+                if (decisionGeneration == generation) mutable.update {
+                    it.copy(routeError = (error as? HomeRouteFailure)?.userMessage ?: "暂时无法判断，可手动输入 @Bot")
+                }
+            } finally {
+                if (decisionGeneration == generation) mutable.update { it.copy(deciding = false) }
+            }
         }
     }
     fun send() {
         val before = state.value
         val bot = before.selectedBot ?: return
         if (!before.canSend || dispatcher == null) return
-        decisionGeneration++; decision?.cancel(); debounce?.cancel()
+        cancelDecision()
+        draftSave?.cancel()
         mutable.update { it.copy(dispatching = true, failure = null, routeError = null) }
         viewModelScope.launch { writes.withLock {
             try {
@@ -258,10 +255,8 @@ class HomeComposerViewModel internal constructor(app: Application, private val s
                 val draft = repository.read()
                 storedText = draft.inputText
                 saved.remove<String>(INPUT); saved.remove<Long>(REVISION); saved.remove<String>(BOT); saved.remove<Long>(BOT_REVISION)
-                saved.remove<Boolean>(SUPPRESS_ROUTE); saved.remove<String>(SUPPRESS_BODY)
-                routeSuppressed = false
                 mutable.update { it.copy(input = draft.inputText, revision = draft.revision, items = emptyList(),
-                    manualBot = false, deciding = false,
+                    deciding = false,
                     activeTask = ticket.takeUnless { record -> record.dismissed }, notice = if (bot == HomeBot.FLASHNOTE) "已保存闪念" else null) }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { mutable.update { it.copy(routeError = error.message?.takeIf { msg -> msg.length < 130 } ?: "发送未成功，文字和附件已保留，请重试") } }
@@ -284,7 +279,5 @@ class HomeComposerViewModel internal constructor(app: Application, private val s
         private const val CAMERA = "home_composer_camera"
         private const val BOT = "home_composer_bot"
         private const val BOT_REVISION = "home_composer_bot_revision"
-        private const val SUPPRESS_ROUTE = "home_composer_route_suppressed"
-        private const val SUPPRESS_BODY = "home_composer_route_suppressed_body"
     }
 }

@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.txl.mebot.data.local.MebotDatabase
+import com.txl.mebot.data.local.TradingAlertConnection
 import com.txl.mebot.data.local.TradingPriceAlert
 import com.txl.mebot.data.local.TradingPriceAlertEvent
 import com.txl.mebot.data.models.AesGcmCredentialCipher
@@ -54,6 +55,63 @@ import org.robolectric.annotation.SQLiteMode
 @Config(sdk = [35], application = Application::class)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
 class TradingAlertsTest {
+    @Test
+    fun pushRetryReregistersTheSameDeviceForPriceAndNewsBeforeProbing() = runBlocking<Unit> {
+        val app = ApplicationProvider.getApplicationContext<Context>()
+        val database = MebotDatabase.create(app)
+        val cipher = AesGcmCredentialCipher("test-probe") { SecretKeySpec(ByteArray(32) { 7 }, "AES") }
+        val device = UUID.randomUUID().toString()
+        val tokenReads = AtomicInteger()
+        val requests = CopyOnWriteArrayList<String>()
+        lateinit var repository: TradingAlertsRepository
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val path = request.url.encodedPath
+            requests += path
+            val payload = JSONObject(Buffer().apply { checkNotNull(request.body).writeTo(this) }.readUtf8())
+            assertEquals("Bearer local-bearer", request.header("Authorization"))
+            val response = when (path) {
+                "/api/v1/devices/$device", "/api/v1/news/devices/$device" -> {
+                    assertEquals("PUT", request.method)
+                    assertEquals("current-fcm-token", payload.getString("fcm_token"))
+                    assertEquals("com.txl.mebot", payload.getString("package_name"))
+                    """{"registered":true,"push_available":true}"""
+                }
+                "/api/v1/news/push-check" -> {
+                    assertEquals("POST", request.method)
+                    assertEquals(device, payload.getString("device_id"))
+                    repository.receivePushCheck(device, payload.getString("check_id"))
+                    """{"accepted":true}"""
+                }
+                else -> error("Unexpected request $path")
+            }
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(response.toResponseBody()).build()
+        }.build()
+        repository = TradingAlertsRepository(database, cipher, "com.txl.mebot", { client }, {
+            tokenReads.incrementAndGet()
+            "current-fcm-token"
+        })
+        try {
+            val encrypted = cipher.encrypt("local-bearer")
+            val connection = TradingAlertConnection(endpoint = "https://alerts.example/api/v1/", deviceId = device,
+                tokenCiphertext = encrypted.ciphertext, tokenIv = encrypted.iv)
+            database.tradingAlerts().saveConnection(connection)
+
+            assertFalse(repository.refreshPushRegistration(UUID.randomUUID().toString()))
+            assertTrue(requests.isEmpty())
+            assertTrue(repository.refreshPushRegistration(device))
+            assertEquals(1, tokenReads.get())
+            assertTrue(repository.verifyPush(device))
+            assertEquals(setOf("/api/v1/devices/$device", "/api/v1/news/devices/$device"), requests.dropLast(1).toSet())
+            assertEquals(3, requests.size)
+            assertEquals("/api/v1/news/push-check", requests.last())
+            assertEquals(device, database.tradingAlerts().connection()?.deviceId)
+        } finally {
+            database.close()
+        }
+    }
+
     @Test
     fun aLostReplyReusesTheSavedRequestKeyAndTheTriggerCanOnlyRingOnce() = runBlocking<Unit> {
         val app = ApplicationProvider.getApplicationContext<Context>()

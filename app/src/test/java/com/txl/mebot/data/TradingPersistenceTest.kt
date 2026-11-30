@@ -21,9 +21,9 @@ import com.txl.mebot.data.local.TradingTrendHistoryEntity
 import com.txl.mebot.data.models.AndroidKeystoreCredentialCipher
 import com.txl.mebot.data.media.LocalMediaStore
 import com.txl.mebot.data.trading.BinanceTradingApi
+import com.txl.mebot.data.trading.CANDLE_PAGE
 import com.txl.mebot.data.trading.POSITION_HISTORY_PAGE
 import com.txl.mebot.data.trading.TradingContract
-import com.txl.mebot.data.trading.MarketQuote
 import com.txl.mebot.data.trading.TradingException
 import com.txl.mebot.data.trading.TradingHistorySummary
 import com.txl.mebot.data.trading.TradingInterval
@@ -79,6 +79,101 @@ class TradingPersistenceTest {
     @After
     fun cleanup() {
         context.deleteDatabase(MebotDatabase.FILE_NAME)
+    }
+
+    @Test
+    fun intervalSwitchUsesFreshCandlesOrOnlyTheRequestedCachedPeriod() = runBlocking<Unit> {
+        val contract = TradingContract.BTC
+        val time = 1_795_536_000_000L
+        val cachedHour = TradingCandle("1h", time, 100.0, 105.0, 98.0, 100.0, 10.0, contract.symbol)
+        val cachedFourHours = cachedHour.copy(interval = "4h", close = 101.0)
+        val downloads = AtomicInteger()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            downloads.incrementAndGet()
+            val interval = request.url.queryParameter("interval")
+            val available = request.url.encodedPath == "/fapi/v1/klines" &&
+                request.url.queryParameter("symbol") == contract.symbol && interval == "1h"
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                .code(if (available) 200 else 503)
+                .message(if (available) "OK" else "Unavailable")
+                .body((if (available) """[[$time,100,105,98,103,10]]""" else "{}").toResponseBody())
+                .build()
+        }.build()
+        val database = MebotDatabase.create(context)
+        try {
+            database.trading().storeCandles(listOf(cachedHour, cachedFourHours))
+            val repository = TradingRepository(database, AndroidKeystoreCredentialCipher(), BinanceTradingApi(client))
+
+            val fresh = cachedHour.copy(close = 103.0)
+            assertEquals(listOf(fresh) to null, repository.intervalCandles(contract, TradingInterval.H1))
+            assertEquals(listOf(fresh), repository.cachedCandles(contract, TradingInterval.H1))
+            assertEquals(listOf(cachedFourHours) to TradingProblem.NETWORK, repository.intervalCandles(contract, TradingInterval.H4))
+            assertEquals(emptyList<TradingCandle>() to TradingProblem.NETWORK, repository.intervalCandles(contract, TradingInterval.D1))
+            assertEquals(3, downloads.get())
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun reviewPagesReachTheCandleCapturedWhenTheReviewOpened() = runBlocking<Unit> {
+        val contract = TradingContract.HYPE
+        val interval = TradingInterval.M15
+        val step = 15 * 60_000L
+        val market = List(CANDLE_PAGE * 4 + 1) { index ->
+            TradingCandle(interval.apiValue, 1_795_536_000_000L + step * index, 100.0, 105.0, 98.0, 103.0, 10.0, contract.symbol)
+        }
+        val lastAtOpen = market[market.lastIndex - 1]
+        val openedAt = lastAtOpen.time + step / 2
+        val focus = market[200].time + step / 2
+        val requests = mutableListOf<Pair<Long?, Long>>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            assertEquals("/fapi/v1/klines", request.url.encodedPath)
+            assertEquals(contract.symbol, request.url.queryParameter("symbol"))
+            assertEquals(interval.apiValue, request.url.queryParameter("interval"))
+            val from = request.url.queryParameter("startTime")?.toLong()
+            val through = requireNotNull(request.url.queryParameter("endTime")).toLong()
+            requests += from to through
+            val rows = JSONArray()
+            market.filter { it.time in (from ?: Long.MIN_VALUE)..through }.takeLast(CANDLE_PAGE).forEach { bar ->
+                rows.put(JSONArray(listOf(bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume)))
+            }
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                .code(200).message("OK").body(rows.toString().toResponseBody()).build()
+        }.build()
+        val database = MebotDatabase.create(context)
+        try {
+            val repository = TradingRepository(database, AndroidKeystoreCredentialCipher(), BinanceTradingApi(client))
+            database.trading().storeCandles(listOf(market[200], lastAtOpen.copy(close = 101.0)))
+            val snapshot = repository.reviewSnapshot(contract, interval, openedAt)
+            assertEquals(lastAtOpen, snapshot.bars.last())
+            assertNull(snapshot.problem)
+            val initial = repository.candlesForReview(contract, interval, focus, snapshot)
+            assertTrue(market[200] in initial)
+            assertTrue(snapshot.hasNewerThan(initial.last().time))
+            assertEquals(snapshot.bars, repository.candlesForReview(contract, interval, lastAtOpen.time, snapshot))
+
+            database.trading().storeCandles(listOf(lastAtOpen.copy(close = 104.0), market.last()))
+            val middle = repository.laterReviewCandles(contract, interval, initial.last().time, snapshot)
+            assertTrue(middle.hasLater)
+            val tail = repository.laterReviewCandles(contract, interval, middle.bars.last().time, snapshot)
+            assertFalse(tail.hasLater)
+            assertEquals(lastAtOpen, tail.bars.last())
+            assertEquals(
+                market.filter { it.time in initial.first().time..lastAtOpen.time },
+                initial + middle.bars + tail.bars,
+            )
+            assertEquals(emptyList<TradingCandle>(), repository.laterReviewCandles(contract, interval, lastAtOpen.time, snapshot).bars)
+            assertEquals(4, requests.size)
+            assertEquals(null to openedAt, requests.first())
+            assertEquals(initial.last().time + step, requests[2].first)
+            assertEquals(middle.bars.last().time + step, requests[3].first)
+            assertEquals(snapshot.bars.first().time - 1, requests.last().second)
+        } finally {
+            database.close()
+        }
     }
 
     @Test
@@ -471,11 +566,6 @@ class TradingPersistenceTest {
                         .put(exchangeContract("HALTED", "0.01").put("status", "CLOSE"))
                         .put(exchangeContract("EXPIRY", "0.01").put("contractType", "CURRENT_QUARTER"))).toString()
                 }
-                "/fapi/v1/ticker/24hr" -> when (request.url.queryParameter("symbol")) {
-                    "SOLUSDT" -> """{"symbol":"SOLUSDT","lastPrice":"125.80","priceChangePercent":"-1.85"}"""
-                    "QQQUSDT" -> """{"symbol":"QQQUSDT","lastPrice":"627.11","priceChangePercent":"0.65"}"""
-                    else -> error("Unexpected ticker")
-                }
                 "/fapi/v1/klines" -> {
                     assertEquals("QQQUSDT", request.url.queryParameter("symbol"))
                     assertTrue(request.url.queryParameter("interval") in setOf("1m", "15m"))
@@ -514,8 +604,6 @@ class TradingPersistenceTest {
             assertEquals(TradingProblem.CONTRACT_UNAVAILABLE, rejection("HALTED"))
             assertEquals(TradingProblem.CONTRACT_UNAVAILABLE, rejection("EXPIRY"))
             assertEquals(TradingProblem.CONTRACT_UNAVAILABLE, rejection("SETTLING"))
-            assertEquals(MarketQuote(125.80, -1.85), repository.quote(sol))
-            assertEquals(MarketQuote(627.11, 0.65), repository.quote(qqq))
             val qqqCandle = repository.recent(qqq, TradingInterval.M15).single()
             assertEquals("QQQUSDT", qqqCandle.symbol)
             assertEquals(627.11, qqqCandle.close, 0.0)
@@ -868,6 +956,38 @@ class TradingPersistenceTest {
         withDatabase { database ->
             assertTrue(database.tradingNews().observeHasUnread(100, dayStart = 0L, dayEnd = Long.MAX_VALUE).first())
             assertEquals(listOf("new", "legacy"), database.tradingNews().observeHistory(100, dayStart = 0L, dayEnd = Long.MAX_VALUE).first().map { it.record.newsId })
+        }
+    }
+
+    @Test
+    fun installedSchema41RetainsPlansFillsAndNewsWhenAddingPositionReasons() = runBlocking<Unit> {
+        createInstalledSchema(41)
+        val retained = "retained-41"
+        withDatabase { database ->
+            val room = database.openHelper.writableDatabase
+            assertEquals(42, room.version)
+            room.query("PRAGMA foreign_key_check").use { assertFalse(it.moveToFirst()) }
+            room.query("SELECT unread FROM trading_news").use {
+                assertTrue(it.moveToFirst())
+                assertEquals(1, it.getInt(0))
+            }
+            val dao = database.trading()
+            assertEquals(retained, dao.observeNote(retained).first())
+            assertEquals(retained, dao.fillsBetween(retained, 0, 2, retained).single().reason)
+            assertEquals(retained, dao.closedPositions(retained, retained, 0).single().realizedPnl)
+            val plan = checkNotNull(dao.positionPlan(retained, retained, retained))
+            assertEquals(retained, plan.stopLoss)
+            assertEquals(retained, plan.takeProfit)
+            assertNull(plan.openingReason)
+            assertNull(plan.closingReason)
+            dao.savePositionPlan(plan.copy(openingReason = "顺势入场", closingReason = "趋势结束"))
+        }
+        withDatabase { database ->
+            val plan = checkNotNull(database.trading().positionPlan(retained, retained, retained))
+            assertEquals("顺势入场", plan.openingReason)
+            assertEquals("趋势结束", plan.closingReason)
+            assertEquals(retained, plan.stopLoss)
+            assertEquals(retained, plan.takeProfit)
         }
     }
 

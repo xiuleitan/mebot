@@ -50,63 +50,76 @@ class HomeRoutingViewModelTest {
         val asset = MediaAssetEntity("fixture", MediaSource.IMPORTED, mimeType = "image/png", byteCount = 1, width = 1, height = 1, createdAt = 1)
         container.database.mediaDao().insert(asset); container.homeComposer.attach(asset, "附件")
         await { model.state.value.items.size == 1 }; model.chooseBot(HomeBot.FLASHNOTE)
-        assertFalse(model.state.value.canSend); model.send(); idle(2_500)
+        assertFalse(model.state.value.canSend); assertFalse(model.state.value.canDecide)
+        model.send(); model.decide(); idle(2_500)
         assertTrue(requests.isEmpty()); assertTrue(container.database.flashnoteDao().notes(FlashnoteStatus.PENDING).isEmpty())
-        model.changeInput("  \n"); idle(2_500); assertFalse(model.state.value.canSend); assertTrue(requests.isEmpty())
+        model.changeInput("  \n"); model.decide(); idle(2_500)
+        assertFalse(model.state.value.canSend); assertFalse(model.state.value.canDecide); assertTrue(requests.isEmpty())
     }
-    @Test fun continuousEditingWaitsForOneAndAHalfIdleSecondsAndUnchangedTextDoesNotRepeatRequests() {
+    @Test fun typingAndWaitingNeverRouteAndAButtonPressOnlySelectsTheBot() {
+        val answer = CompletableDeferred<HomeBot>()
+        choose = { answer.await() }
         repeat(6) {
             model.changeInput("明天买菜 $it")
             idle(400)
-            assertTrue(requests.isEmpty())
         }
         model.changeInput("明天买菜")
-        idle(600)
-        model.changeInput("明天买菜") // 相同文字的重复回调不重新计时。
-        idle(899); assertTrue(requests.isEmpty())
-        idle(1); assertEquals(listOf("明天买菜"), requests)
-        idle(3_000); assertEquals(1, requests.size)
-        model.changeInput("后天买菜")
-        idle(1_499); assertEquals(1, requests.size)
-        idle(1); assertEquals(listOf("明天买菜", "后天买菜"), requests)
-        model.changeInput("还没有输完的内容")
-        idle(1_400); model.changeInput("")
-        idle(2_500); assertEquals(2, requests.size)
-        assertNull(model.state.value.selectedBot); assertFalse(model.state.value.deciding)
+        idle(2_500)
+        assertTrue(requests.isEmpty())
+        assertTrue(model.state.value.canDecide)
+        assertFalse(model.state.value.deciding)
+        assertFalse(model.state.value.canSend)
+        model.send()
+        model.decide()
+        idle(0)
+        assertEquals(listOf("明天买菜"), requests)
+        assertTrue(model.state.value.deciding)
+        assertFalse(model.state.value.canDecide)
+        assertFalse(model.state.value.canSend)
+        model.decide()
+        model.send()
+        idle(100)
+        assertEquals(1, requests.size)
+        answer.complete(HomeBot.SCHEDULE)
+        await { model.state.value.canSend }
+        assertEquals("@日程 明天买菜", model.state.value.input)
+        assertNull(model.state.value.activeTask)
     }
-    @Test fun manualChoiceSurvivesLateAnswerButBodyEditingStartsANewDecisionWithoutTheMention() {
+    @Test fun manualChoiceSurvivesLateAnswerAndEditingResetsItUntilTheNextButtonPress() {
         val late = CompletableDeferred<HomeBot>()
         choose = { withContext(NonCancellable) { late.await() } }
         repeat(20) { model.changeInput("明天买菜 $it") }
-        idle(1_550); assertEquals(listOf("明天买菜 19"), requests)
+        model.decide(); await { requests.size == 1 }
+        assertEquals(listOf("明天买菜 19"), requests)
         model.chooseBot(HomeBot.ARCHIVE)
         late.complete(HomeBot.SCHEDULE); idle(100)
-        assertEquals(HomeBot.ARCHIVE, model.state.value.selectedBot); assertTrue(model.state.value.manualBot)
+        assertEquals(HomeBot.ARCHIVE, model.state.value.selectedBot); assertTrue(model.state.value.canSend)
         assertEquals("@档案 明天买菜 19", model.state.value.input)
         choose = { HomeBot.FLASHNOTE }
-        model.changeInput("@档案 做一个工具"); idle(1_499)
-        assertFalse(model.state.value.canSend); assertFalse(model.state.value.manualBot)
+        model.changeInput("@档案 做一个工具"); idle(2_500)
+        assertFalse(model.state.value.canSend); assertTrue(model.state.value.canDecide)
+        assertEquals("做一个工具", model.state.value.input)
         assertEquals(1, requests.size)
-        idle(1)
+        model.decide(); await { model.state.value.canSend }
         assertEquals("@闪念 做一个工具", model.state.value.input)
         assertEquals(listOf("明天买菜 19", "做一个工具"), requests)
     }
     @Test fun deletingOrMisspellingMentionDisablesSendWithoutAutomaticallyPuttingItBack() {
-        model.changeInput("明天买菜"); idle(1_550)
+        model.changeInput("明天买菜"); model.decide(); await { model.state.value.canSend }
         assertEquals("@日程 明天买菜", model.state.value.input); assertTrue(model.state.value.canSend)
         model.changeInput("明天买菜"); idle(2_500)
-        assertNull(model.state.value.selectedBot); assertFalse(model.state.value.canSend)
+        assertNull(model.state.value.selectedBot); assertFalse(model.state.value.canSend); assertTrue(model.state.value.canDecide)
         assertEquals(1, requests.size); model.send(); idle(100); assertNull(model.state.value.activeTask)
         model.changeInput("@日 明天买菜"); idle(2_500)
-        assertFalse(model.state.value.canSend); assertEquals(1, requests.size)
+        assertFalse(model.state.value.canSend); assertTrue(model.state.value.canDecide); assertEquals(1, requests.size)
         model.chooseBot(HomeBot.ARCHIVE); assertEquals("@档案 明天买菜", model.state.value.input)
         assertTrue(model.state.value.canSend)
-        model.changeInput("@档案 后天买菜"); idle(1_550)
+        model.changeInput("@档案 后天买菜"); model.decide(); await { model.state.value.canSend }
         assertEquals("@日程 后天买菜", model.state.value.input)
         assertEquals(listOf("明天买菜", "后天买菜"), requests)
     }
     @Test fun deletedMentionRemainsDeletedWhenTheActivityIsRestored() {
-        model.changeInput("明天买菜"); idle(1_550)
+        model.changeInput("明天买菜"); model.decide(); await { model.state.value.canSend }
         var saving = model.savePendingInput(); await { saving.isCompleted }
         model.changeInput("明天买菜")
         handle = SavedStateHandle(handle.keys().associateWith { handle.get<Any>(it) })
@@ -119,21 +132,23 @@ class HomeRoutingViewModelTest {
         })[HomeComposerViewModel::class.java]
         await { model.state.value.loaded }; idle(2_500)
         assertEquals("明天买菜", model.state.value.input)
-        assertNull(model.state.value.selectedBot); assertFalse(model.state.value.canSend); assertEquals(1, requests.size)
+        assertNull(model.state.value.selectedBot); assertFalse(model.state.value.canSend); assertTrue(model.state.value.canDecide)
+        assertEquals(1, requests.size)
     }
-    @Test fun olderAutomaticAnswerCannotReplaceTheBotForNewerText() {
+    @Test fun olderAnswerCannotReplaceTheBotForNewerText() {
         val first = CompletableDeferred<HomeBot>(); val second = CompletableDeferred<HomeBot>()
         choose = { text -> withContext(NonCancellable) { if (text == "旧输入") first.await() else second.await() } }
-        model.changeInput("旧输入"); idle(1_550)
-        model.changeInput("新输入"); idle(1_550)
+        model.changeInput("旧输入"); model.decide(); await { requests.size == 1 }
+        model.changeInput("新输入"); model.decide(); await { requests.size == 2 }
         second.complete(HomeBot.SUBSCRIPTIONS); await { model.state.value.selectedBot == HomeBot.SUBSCRIPTIONS }
         first.complete(HomeBot.SCHEDULE); idle(100)
         assertEquals(HomeBot.SUBSCRIPTIONS, model.state.value.selectedBot)
     }
     @Test fun routeFailureKeepsInputAndManualChoiceCanStillSaveAFlashnoteWithoutChat() = runBlocking {
         choose = { throw HomeRouteFailure("暂时断网") }
-        model.changeInput("做一个小工具"); idle(1_550); await { model.state.value.routeError != null }
+        model.changeInput("做一个小工具"); model.decide(); await { model.state.value.routeError != null }
         assertEquals("做一个小工具", model.state.value.input); assertFalse(model.state.value.canSend)
+        assertTrue(model.state.value.canDecide)
         model.chooseBot(HomeBot.FLASHNOTE); assertTrue(model.state.value.canSend)
         model.send(); model.send()
         await { !model.state.value.dispatching && model.state.value.input.isEmpty() }
@@ -142,7 +157,7 @@ class HomeRoutingViewModelTest {
         assertEquals(1, requests.size)
     }
     @Test fun decisionStopsAfterHandoffAndTheTaskHasItsOwnPersistedSession() {
-        model.changeInput("明天买菜"); idle(1_550); await { model.state.value.selectedBot == HomeBot.SCHEDULE }
+        model.changeInput("明天买菜"); model.decide(); await { model.state.value.selectedBot == HomeBot.SCHEDULE }
         model.send(); await { model.state.value.activeTask != null }
         val task = model.state.value.activeTask!!
         assertEquals("schedule", task.botId); assertFalse(model.state.value.editable)

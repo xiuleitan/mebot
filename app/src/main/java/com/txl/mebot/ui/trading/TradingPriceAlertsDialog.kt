@@ -92,7 +92,6 @@ private val PriceAlertButtonPadding = PaddingValues(horizontal = 8.dp, vertical 
 
 @Composable
 internal fun TradingPriceAlertButton(hasActiveAlerts: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
         Surface(
             onClick = hapticAction(onClick),
@@ -100,15 +99,15 @@ internal fun TradingPriceAlertButton(hasActiveAlerts: Boolean, modifier: Modifie
                 if (hasActiveAlerts) stateDescription = "有正在监控的价格提醒"
             },
             shape = PriceAlertControlShape,
-            color = colors.surfaceVariant,
-            contentColor = colors.primary,
+            color = Color(0xFFE3E6EB),
+            contentColor = Color.Black,
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(painterResource(R.drawable.ic_alarm), "价格提醒", Modifier.size(19.dp))
                 if (hasActiveAlerts) {
                     Box(
                         Modifier.align(Alignment.TopEnd).padding(top = 3.dp, end = 3.dp)
-                            .size(6.dp).background(Color(0xFFFFC45C), CircleShape),
+                            .size(6.dp).background(Color.Red, CircleShape),
                     )
                 }
             }

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -24,6 +25,7 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -36,8 +38,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
@@ -50,8 +55,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.txl.mebot.BuildConfig
 import com.txl.mebot.R
 import com.txl.mebot.data.trading.alerts.ProbeAlertException
+import com.txl.mebot.data.trading.alerts.TradingAlertVibrationPreferences
 import com.txl.mebot.data.trading.alerts.TradingAlertsRepository
 import com.txl.mebot.ui.common.hapticAction
+import com.txl.mebot.ui.common.hapticChange
 import com.txl.mebot.ui.trading.TradingConnectionDialog
 import com.txl.mebot.ui.trading.rememberTradingViewModel
 import kotlinx.coroutines.CancellationException
@@ -64,6 +71,9 @@ internal fun TradingSettingsScreen(onBack: () -> Unit) {
     val configured = configuration?.getOrNull()
     val loadFailed = configuration?.isFailure == true
     val alertEndpoint by model.priceAlerts.endpoint.collectAsStateWithLifecycle(initialValue = null)
+    val context = LocalContext.current
+    val vibrationPreferences = remember(context) { TradingAlertVibrationPreferences(context) }
+    var vibrationEnabled by remember(vibrationPreferences) { mutableStateOf(vibrationPreferences.enabled) }
     var showConnection by remember { mutableStateOf(false) }
     var showAlertConnection by rememberSaveable { mutableStateOf(false) }
     val colors = settingsColors()
@@ -127,6 +137,10 @@ internal fun TradingSettingsScreen(onBack: () -> Unit) {
                 ),
                 onClick = { showAlertConnection = true },
             )
+            TradingAlertVibrationSetting(vibrationEnabled) { enabled ->
+                vibrationPreferences.enabled = enabled
+                vibrationEnabled = enabled
+            }
         }
     }
 
@@ -139,6 +153,25 @@ internal fun TradingSettingsScreen(onBack: () -> Unit) {
             repository = model.priceAlerts,
             onDismiss = { showAlertConnection = false },
         )
+    }
+}
+
+@Composable
+private fun TradingAlertVibrationSetting(enabled: Boolean, onChange: (Boolean) -> Unit) {
+    val colors = settingsColors()
+    Surface(shape = RoundedCornerShape(18.dp), color = colors.surface, contentColor = colors.ink) {
+        Row(
+            Modifier.fillMaxWidth().toggleable(enabled, role = Role.Switch, onValueChange = hapticChange(onChange))
+                .padding(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                stringResource(R.string.trading_alert_vibration), Modifier.weight(1f),
+                fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+            )
+            Switch(enabled, onCheckedChange = null, modifier = Modifier.clearAndSetSemantics {})
+        }
     }
 }
 

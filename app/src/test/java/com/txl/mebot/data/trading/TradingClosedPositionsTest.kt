@@ -26,6 +26,25 @@ class TradingClosedPositionsTest {
     }
 
     @Test
+    fun reviewUsesSavedReasonsAndLooksUpLegacyNotesWithinTheOpeningAndClosingOrders() {
+        val open = fill(1, "BUY", "1")
+        val openRemainder = fill(2, "BUY", "1").copy(orderId = open.orderId, reason = "旧开单理由")
+        val reduce = fill(3, "SELL", "1").copy(reason = "减仓备注")
+        val close = fill(4, "SELL", "1").copy(reason = "旧平仓理由")
+        val trades = listOf(close, reduce, openRemainder, open)
+        val history = closedTradingPositions(trades, emptyList()).positions.single()
+        val fills = history.reviewFills(trades)
+        assertEquals(
+            TradingPositionReasons("旧开单理由", "旧平仓理由"),
+            history.reviewReasons(fills, TradingPositionReasons()),
+        )
+        assertEquals(
+            TradingPositionReasons("", "新平仓理由"),
+            history.reviewReasons(fills, TradingPositionReasons("", "新平仓理由")),
+        )
+    }
+
+    @Test
     fun closingAndReopeningBetweenPositionSnapshotsCreatesOnlyTheClosedRound() {
         val earlier = fill(1, "BUY", "1")
         val close = fill(2, "SELL", "1", realized = "2.8")

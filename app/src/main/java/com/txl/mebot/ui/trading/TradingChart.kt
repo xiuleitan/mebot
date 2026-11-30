@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Color
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.widget.FrameLayout
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
@@ -16,12 +17,17 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollDispatcher
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.viewinterop.AndroidView
 import com.txl.mebot.data.local.TradingCandle
 import com.txl.mebot.data.local.TradingFill
@@ -34,6 +40,7 @@ import com.txl.mebot.data.trading.TradingLineMove
 import com.txl.mebot.data.trading.TradingPoint
 import java.io.ByteArrayInputStream
 import java.util.TimeZone
+import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -41,6 +48,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal data class TradingChartStopLoss(val price: String, val side: String)
+
+private val ChartPageScrollConnection = object : NestedScrollConnection {}
 
 @Composable
 internal fun TradingChart(
@@ -54,6 +63,12 @@ internal fun TradingChart(
     onOlder: suspend (TradingContract, TradingInterval, Long) -> TradingHistory,
     modifier: Modifier = Modifier,
     focusTime: Long? = null,
+    focusRequest: Int = 0,
+    positionRange: LongRange? = null,
+    fillQuantityLabels: Map<Long, String> = emptyMap(),
+    hasLater: Boolean = false,
+    onNewer: (suspend (TradingContract, TradingInterval, Long) -> TradingHistory)? = null,
+    initialRightMarginFraction: Double? = null,
     tick: TradingCandle? = null,
     lines: List<TradingLine> = emptyList(),
     onMoveLine: (TradingContract, TradingLineMove, (Boolean) -> Unit) -> Unit = { _, _, done -> done(false) },
@@ -61,6 +76,8 @@ internal fun TradingChart(
     stopLosses: List<TradingChartStopLoss> = emptyList(),
     initialBarSpace: Float? = null,
     onBarSpaceChanged: (Float) -> Unit = {},
+    scrollPageVertically: Boolean = false,
+    showCrosshairPriceChange: Boolean = false,
     foreground: (@Composable BoxScope.() -> Unit)? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -78,11 +95,12 @@ internal fun TradingChart(
         )
     }
     val scope = rememberCoroutineScope()
-    val details = remember(contract, interval) { mutableStateOf<TradingCandleDetails?>(null) }
+    val pageScroll = remember { NestedScrollDispatcher() }
+    val scrollModifier = if (scrollPageVertically) Modifier.nestedScroll(ChartPageScrollConnection, pageScroll) else Modifier
     Box(modifier) {
         AndroidView(
             factory = { context -> TradingChartHost(context, TradingChartView(context, scope)) },
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().then(scrollModifier),
             onRelease = { it.chart.release() },
             update = { host ->
                 val view = host.chart
@@ -90,22 +108,28 @@ internal fun TradingChart(
                 view.onLine = onLine
                 view.onMoveLine = onMoveLine
                 view.onOlder = onOlder
+                view.onNewer = onNewer
                 view.onBarSpaceChanged = onBarSpaceChanged
-                view.onCandleDetails = { details.value = it }
+                view.onPageScroll = { delta ->
+                    pageScroll.dispatchPostScroll(Offset.Zero, Offset(0f, delta), NestedScrollSource.UserInput)
+                }
+                view.onPageFling = { velocity ->
+                    pageScroll.dispatchPostFling(Velocity.Zero, Velocity(0f, velocity))
+                }
                 view.render(ChartContent(
                     contract = contract, interval = interval, bars = bars, tick = tick,
                     fills = fills, lines = lines, tool = tool, palette = palette,
-                    focusTime = focusTime, referencePrice = referencePrice,
+                    focusTime = focusTime, focusRequest = focusRequest, positionRange = positionRange,
+                    fillQuantityLabels = fillQuantityLabels, hasLater = hasLater,
+                    initialRightMarginFraction = initialRightMarginFraction, referencePrice = referencePrice,
                     stopLosses = stopLosses,
                     initialBarSpace = initialBarSpace,
-                    customCrosshair = foreground != null,
+                    customCrosshair = showCrosshairPriceChange,
+                    scrollPageVertically = scrollPageVertically,
                 ))
             },
         )
-        if (foreground != null) {
-            foreground(this)
-            TradingCandleDetailsLayer(details, interval, contract.priceDecimals)
-        }
+        if (foreground != null) foreground(this)
     }
 }
 
@@ -169,10 +193,16 @@ private data class ChartContent(
     val tool: DrawingTool?,
     val palette: ChartPalette,
     val focusTime: Long?,
+    val focusRequest: Int,
+    val positionRange: LongRange?,
+    val fillQuantityLabels: Map<Long, String>,
+    val hasLater: Boolean,
+    val initialRightMarginFraction: Double?,
     val referencePrice: Double?,
     val stopLosses: List<TradingChartStopLoss>,
     val initialBarSpace: Float?,
     val customCrosshair: Boolean,
+    val scrollPageVertically: Boolean,
 )
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -181,9 +211,11 @@ private class TradingChartView(context: Context, private val scope: CoroutineSco
     var onLine: (DrawingTool, List<TradingPoint>) -> Unit = { _, _ -> }
     var onMoveLine: (TradingContract, TradingLineMove, (Boolean) -> Unit) -> Unit = { _, _, done -> done(false) }
     var onBarSpaceChanged: (Float) -> Unit = {}
-    var onCandleDetails: (TradingCandleDetails?) -> Unit = {}
+    var onPageScroll: (Float) -> Unit = {}
+    var onPageFling: suspend (Float) -> Unit = {}
     var onOlder: suspend (TradingContract, TradingInterval, Long) -> TradingHistory =
         { _, _, _ -> TradingHistory(emptyList(), false) }
+    var onNewer: (suspend (TradingContract, TradingInterval, Long) -> TradingHistory)? = null
 
     private var ready = false
     private var released = false
@@ -191,6 +223,7 @@ private class TradingChartView(context: Context, private val scope: CoroutineSco
     private var displayed: ChartContent? = null
     private var windowRevision = 0L
     private var historyJob: Job? = null
+    private var pageFling: Job? = null
 
     init {
         setBackgroundColor(Color.TRANSPARENT)
@@ -226,7 +259,7 @@ private class TradingChartView(context: Context, private val scope: CoroutineSco
         if (!ready || released) return
         val old = displayed
         val windowChanged = old == null || old.contract != content.contract ||
-            old.interval != content.interval || old.bars !== content.bars
+            old.interval != content.interval || old.bars !== content.bars || old.hasLater != content.hasLater
         val changes = JSONObject()
         if (windowChanged) {
             historyJob?.cancel()
@@ -237,13 +270,23 @@ private class TradingChartView(context: Context, private val scope: CoroutineSco
                 .put("revision", windowRevision)
                 .put("symbol", content.contract.symbol)
                 .put("pricePrecision", content.contract.priceDecimals)
+                .put("initialRightMarginFraction", content.initialRightMarginFraction)
+                .put("hasLater", content.hasLater)
                 .put("bars", barsJson(content.bars))
                 .put("period", period))
         }
-        if (content.focusTime != null && (windowChanged || old?.focusTime != content.focusTime)) {
+        if (content.focusTime != null && (windowChanged || old?.focusTime != content.focusTime ||
+            old.focusRequest != content.focusRequest
+        )) {
             changes.put("focusTime", content.focusTime)
         }
+        if (old?.positionRange != content.positionRange) {
+            changes.put("positionRange", content.positionRange?.let { range ->
+                JSONObject().put("start", range.first).put("end", range.last)
+            } ?: JSONObject.NULL)
+        }
         if (old?.customCrosshair != content.customCrosshair) changes.put("customCrosshair", content.customCrosshair)
+        if (old?.scrollPageVertically != content.scrollPageVertically) changes.put("scrollPageVertically", content.scrollPageVertically)
         if (windowChanged || old?.referencePrice != content.referencePrice) {
             changes.put("referencePrice", content.referencePrice ?: JSONObject.NULL)
         }
@@ -261,6 +304,11 @@ private class TradingChartView(context: Context, private val scope: CoroutineSco
                     .put("price", it.price.toDouble()))
             }
         })
+        if (old?.fillQuantityLabels.orEmpty() != content.fillQuantityLabels) {
+            changes.put("fillQuantityLabels", JSONObject().apply {
+                content.fillQuantityLabels.forEach { (tradeId, label) -> put(tradeId.toString(), label) }
+            })
+        }
         if (old?.lines !== content.lines) changes.put("lines", JSONArray().apply {
             content.lines.forEach {
                 put(JSONObject().put("id", it.id).put("kind", it.kind).put("time", it.time)
@@ -285,6 +333,11 @@ private class TradingChartView(context: Context, private val scope: CoroutineSco
         displayed = content
     }
 
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) pageFling?.cancel()
+        return super.dispatchTouchEvent(event)
+    }
+
     private fun onEvent(event: JSONObject) {
         val type = event.optString("type")
         if (type != "ready" && type != "lineMove" && type != "barSpace" &&
@@ -296,6 +349,25 @@ private class TradingChartView(context: Context, private val scope: CoroutineSco
                 pending?.let(::render)
             }
             "barSpace" -> onBarSpaceChanged(event.optDouble("value").toFloat())
+            "pageScroll" -> {
+                if (displayed?.scrollPageVertically != true) return
+                val delta = event.optDouble("delta").toFloat()
+                if (delta.isFinite()) {
+                    val screenHeight = resources.displayMetrics.heightPixels.toFloat()
+                    pageFling?.cancel()
+                    onPageScroll(delta.coerceIn(-screenHeight, screenHeight))
+                }
+            }
+            "pageFling" -> {
+                if (displayed?.scrollPageVertically != true) return
+                val velocity = event.optDouble("velocity").toFloat()
+                val config = ViewConfiguration.get(context)
+                if (velocity.isFinite() && abs(velocity) >= config.scaledMinimumFlingVelocity) {
+                    val max = config.scaledMaximumFlingVelocity.toFloat()
+                    pageFling?.cancel()
+                    pageFling = scope.launch { onPageFling(velocity.coerceIn(-max, max)) }
+                }
+            }
             "fill" -> {
                 val ids = event.getJSONArray("tradeIds")
                 onFill(List(ids.length()) { ids.getString(it).toLong() })
@@ -325,29 +397,19 @@ private class TradingChartView(context: Context, private val scope: CoroutineSco
                 if (event.optString("symbol") == current.contract.symbol) onMoveLine(current.contract, move, complete)
                 else complete(false)
             }
-            "candleDetails" -> onCandleDetails(event.optJSONObject("details")?.let { values ->
-                TradingCandleDetails(
-                    time = values.getLong("time"),
-                    open = values.getDouble("open"),
-                    high = values.getDouble("high"),
-                    low = values.getDouble("low"),
-                    close = values.getDouble("close"),
-                    onLeft = values.getBoolean("onLeft"),
-                )
-            })
-            "older" -> {
+            "older", "newer" -> {
                 val id = event.getLong("id")
-                val before = event.getLong("before")
+                val boundary = event.getLong("time")
                 val current = displayed ?: return
-                val interval = TradingInterval.entries.firstOrNull { it.apiValue == event.optString("interval") } ?: return
-                if (before <= 0 || interval != current.interval) return
+                if (boundary <= 0 || current.interval.apiValue != event.optString("interval")) return
+                val load = if (type == "older") onOlder else onNewer?.takeIf { current.hasLater } ?: return
                 val revision = windowRevision
                 historyJob?.cancel()
                 historyJob = scope.launch {
-                    val history = onOlder(current.contract, interval, before)
+                    val history = load(current.contract, current.interval, boundary)
                     if (!released && revision == windowRevision) {
                         evaluateJavascript(
-                            "window.tradeChart.history(" + id + "," + barsJson(history.bars) + "," + history.hasEarlier + ")",
+                            "window.tradeChart.history($id,${barsJson(history.bars)},${history.hasEarlier},${history.hasLater})",
                             null,
                         )
                     }
@@ -359,6 +421,7 @@ private class TradingChartView(context: Context, private val scope: CoroutineSco
     fun release() {
         released = true
         historyJob?.cancel()
+        pageFling?.cancel()
         removeJavascriptInterface("TradingHost")
         stopLoading()
         destroy()

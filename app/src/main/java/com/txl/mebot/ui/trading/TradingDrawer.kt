@@ -9,6 +9,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,6 +26,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -32,8 +35,10 @@ import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -58,6 +63,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -77,6 +83,7 @@ import com.txl.mebot.data.trading.TradingContract
 import com.txl.mebot.ui.common.hapticAction
 import com.txl.mebot.ui.schedule.localPhoto
 import kotlin.math.abs
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.launch
 
 internal val ContractCardMinHeight = 34.dp
@@ -89,8 +96,10 @@ private enum class TradingDrawerPanel { CONTRACTS, NEWS }
 internal fun TradingDrawer(
     model: TradingViewModel,
     contract: TradingContract,
+    selectedPrice: Double?,
     quote: MarketQuote?,
     openPositionSymbols: Set<String>,
+    backEvents: ReceiveChannel<Unit>,
     content: @Composable (openContracts: () -> Unit, openNews: () -> Unit) -> Unit,
 ) {
     val drawer = rememberDrawerState(DrawerValue.Closed)
@@ -117,11 +126,17 @@ internal fun TradingDrawer(
         panel = destination
         scope.launch { drawer.open() }
     }
-    val title = stringResource(R.string.trading_contracts)
-    val titleStyle = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+    LaunchedEffect(backEvents) {
+        for (event in backEvents) {
+            if (drawer.isOpen || drawer.targetValue == DrawerValue.Open) close()
+            else open(TradingDrawerPanel.CONTRACTS)
+        }
+    }
+    val defaultTitle = stringResource(R.string.trading_watchlist_title)
+    val titleStyle = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
     val textMeasurer = rememberTextMeasurer()
-    val titleWidth = remember(title, titleStyle, textMeasurer) {
-        textMeasurer.measure(title, titleStyle, maxLines = 1).size.width
+    val titleWidth = remember(defaultTitle, titleStyle, textMeasurer) {
+        textMeasurer.measure(defaultTitle, titleStyle, maxLines = 1).size.width
     }
     val density = LocalDensity.current
     val extra = with(density) { (MaterialTheme.typography.titleSmall.fontSize * 2).toDp() }
@@ -144,7 +159,7 @@ internal fun TradingDrawer(
                     if (showContent) {
                         when (panel) {
                             TradingDrawerPanel.CONTRACTS -> TradingWatchlist(
-                                model, contract, quote, openPositionSymbols, animatePositions = watchlistVisible,
+                                model, contract, selectedPrice, quote, openPositionSymbols, animatePositions = watchlistVisible,
                             ) { selected ->
                                 close()
                                 model.selectContract(selected)
@@ -177,11 +192,15 @@ internal fun TradingDrawer(
 private fun TradingWatchlist(
     model: TradingViewModel,
     selected: TradingContract,
+    selectedPrice: Double?,
     quote: MarketQuote?,
     openPositionSymbols: Set<String>,
     animatePositions: Boolean,
     onSelect: (TradingContract) -> Unit,
 ) {
+    val customTitle by model.watchlistTitle.collectAsStateWithLifecycle()
+    val defaultTitle = stringResource(R.string.trading_watchlist_title)
+    val title = customTitle ?: defaultTitle
     val entries by model.watchlist.collectAsStateWithLifecycle()
     val contracts = remember(entries) { entries.map { it.contract } }
     val categories = remember(entries) {
@@ -208,6 +227,7 @@ private fun TradingWatchlist(
         )
     } else null
     var adding by rememberSaveable { mutableStateOf(false) }
+    var editingTitle by rememberSaveable { mutableStateOf(false) }
     var showingPerformance by rememberSaveable { mutableStateOf(false) }
     var addedSymbol by rememberSaveable { mutableStateOf<String?>(null) }
     var mode by rememberSaveable { mutableStateOf(WatchlistMode.BROWSE) }
@@ -235,14 +255,24 @@ private fun TradingWatchlist(
             checkedContentColor = colors.primary,
         )
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                stringResource(R.string.trading_contracts),
-                modifier = Modifier.weight(1f).semantics { heading() },
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Box(
+                Modifier.weight(1f).heightIn(min = 48.dp)
+                    .clickable(
+                        onClickLabel = stringResource(R.string.trading_watchlist_edit_heading),
+                        role = Role.Button,
+                        onClick = hapticAction { editingTitle = true },
+                    )
+                    .semantics { heading() },
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             IconButton(onClick = hapticAction { showingPerformance = true }) {
                 Icon(
                     painterResource(R.drawable.ic_trading_performance),
@@ -313,14 +343,17 @@ private fun TradingWatchlist(
             modifier = Modifier.fillMaxWidth().weight(1f),
         ) { item, position ->
             val current = item.symbol == selected.symbol
+            val watchlistQuote = quotes[item.symbol]
+            val cardQuote = if (current) quote ?: watchlistQuote else watchlistQuote
             val customIcon by remember(model, item.symbol) { model.observeCustomContractIcon(item.symbol) }
                 .collectAsStateWithLifecycle(initialValue = null)
             TradingContractCard(
-                item, if (current) quote ?: quotes[item] else quotes[item], current,
+                item, cardQuote, current,
                 modifier = position, customIconPath = customIcon, selectable = mode != WatchlistMode.SORT,
                 hasPosition = item.symbol in openPositionSymbols,
                 categoryBackground = categories[item.symbol]?.let(categoryColors::get)?.background,
                 positionProgress = positionProgress,
+                price = selectedPrice.takeIf { current } ?: cardQuote?.lastPrice,
             ) {
                 if (mode == WatchlistMode.EDIT) editingSymbol = item.symbol else onSelect(item)
             }
@@ -350,6 +383,47 @@ private fun TradingWatchlist(
     if (showingPerformance) {
         TradingPerformanceDialog(observe = model::performance, onDismiss = { showingPerformance = false })
     }
+    if (editingTitle) {
+        TradingWatchlistTitleDialog(title, defaultTitle, onDismiss = { editingTitle = false }) { value ->
+            model.saveWatchlistTitle(value)
+            editingTitle = false
+        }
+    }
+}
+
+@Composable
+private fun TradingWatchlistTitleDialog(
+    title: String,
+    defaultTitle: String,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit,
+) {
+    var draft by rememberSaveable { mutableStateOf(title) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.trading_watchlist_edit_heading)) },
+        text = {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text(stringResource(R.string.trading_watchlist_heading_label)) },
+                placeholder = { Text(defaultTitle) },
+                minLines = 2,
+                maxLines = 5,
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = hapticAction { onSave(draft) }) {
+                Text(stringResource(R.string.trading_watchlist_save_heading))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = hapticAction(onDismiss)) {
+                Text(stringResource(android.R.string.cancel))
+            }
+        },
+    )
 }
 
 @Composable
@@ -363,6 +437,7 @@ internal fun TradingContractCard(
     hasPosition: Boolean = false,
     categoryBackground: Color? = null,
     positionProgress: State<Float>? = null,
+    price: Double? = quote?.lastPrice,
     onSelect: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -404,7 +479,7 @@ internal fun TradingContractCard(
                 if (hasPosition) WatchlistPositionIndicator(positionProgress)
             }
             Text(
-                quote?.let { formatPrice(it.lastPrice, contract.priceDecimals) } ?: "—",
+                price?.let { formatPrice(it, contract.priceDecimals) } ?: "—",
                 style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
                 fontWeight = FontWeight.SemiBold,
                 textAlign = TextAlign.End,

@@ -5,6 +5,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,7 +37,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.IntrinsicMeasurable
 import androidx.compose.ui.layout.IntrinsicMeasureScope
 import androidx.compose.ui.layout.Layout
@@ -50,6 +56,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.txl.mebot.R
@@ -66,6 +73,14 @@ private val NoteField = Color(0xFF201C15)
 private val NoteBorder = Color(0xFF705930)
 private val NoteListNumber = Regex("""^(?:\d+(?:[.．](?!\d)|[、)）])|[（(]\d+[)）])\s*""")
 private const val NotePreviewLines = 7
+
+private val NoteScrollBoundary = object : NestedScrollConnection {
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset =
+        Offset(0f, available.y)
+
+    override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity =
+        Velocity(0f, available.y)
+}
 
 private fun withoutNoteListNumber(line: String): String {
     val unindented = line.trimStart()
@@ -86,7 +101,6 @@ internal fun numberedTradingNote(note: String): String = note.lineSequence()
 internal fun TradingNoteAndNews(
     note: String?,
     latestNews: List<TradingNewsStory>,
-    pushStatus: TradingPushStatus,
     onOpenNews: () -> Unit,
     onEdit: () -> Unit,
     hasUnreadNews: Boolean = false,
@@ -111,13 +125,18 @@ internal fun TradingNoteAndNews(
             contentColor = NoteGold,
             border = BorderStroke(1.dp, NoteBorder),
         ) {
+            val scroll = remember(preview) { ScrollState(0) }
             Box(
-                Modifier.heightIn(min = 48.dp).padding(horizontal = 8.dp, vertical = 6.dp),
+                Modifier.heightIn(min = 48.dp)
+                    .nestedScroll(NoteScrollBoundary)
+                    .scrollable(scroll, orientation = Orientation.Vertical, reverseDirection = true)
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                    .verticalScroll(scroll, enabled = false),
                 contentAlignment = if (numbered == null) Alignment.CenterStart else Alignment.TopStart,
             ) {
                 if (numbered == null) {
                     Text(preview, style = fonts.bodySmall, maxLines = NotePreviewLines, overflow = TextOverflow.Ellipsis)
-                } else TradingScrollableNote(preview, fonts.bodySmall)
+                } else TradingNotePreviewText(preview, fonts.bodySmall)
             }
         }
         Surface(
@@ -128,14 +147,13 @@ internal fun TradingNoteAndNews(
             contentColor = colors.onSurfaceVariant,
             border = BorderStroke(1.dp, colors.outlineVariant),
         ) {
-            TradingNewsPreview(latestNews, pushStatus, hasUnreadNews)
+            TradingNewsPreview(latestNews, hasUnreadNews)
         }
     }
 }
 
 @Composable
-private fun TradingScrollableNote(text: String, style: TextStyle) {
-    val scroll = remember(text) { ScrollState(0) }
+private fun TradingNotePreviewText(text: String, style: TextStyle) {
     val textMeasurer = rememberTextMeasurer()
     val previewSize = remember(text, style, textMeasurer) {
         object : MeasurePolicy {
@@ -151,7 +169,7 @@ private fun TradingScrollableNote(text: String, style: TextStyle) {
         }
     }
     Layout(
-        content = { Text(text, Modifier.fillMaxWidth().verticalScroll(scroll), style = style) },
+        content = { Text(text, Modifier.fillMaxWidth(), style = style) },
         measurePolicy = previewSize,
     )
 }

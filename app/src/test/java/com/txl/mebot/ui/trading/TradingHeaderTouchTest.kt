@@ -9,8 +9,11 @@ import android.os.SystemClock
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebView
 import androidx.activity.ComponentActivity
-import androidx.compose.foundation.clickable
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -32,9 +35,11 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.AndroidUiFrameClock
@@ -49,30 +54,48 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsOwner
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.sp
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.children
+import androidx.test.core.app.ApplicationProvider
+import com.txl.mebot.MebotApplication
 import com.txl.mebot.R
+import com.txl.mebot.data.local.TradingCandle
+import com.txl.mebot.data.local.TradingClosedPosition
+import com.txl.mebot.data.local.TradingFill
 import com.txl.mebot.data.local.TradingPriceAlert
+import com.txl.mebot.data.trading.DrawingTool
 import com.txl.mebot.data.trading.MarketQuote
 import com.txl.mebot.data.trading.TradingContract
+import com.txl.mebot.data.trading.TradingHistory
 import com.txl.mebot.data.trading.TradingInterval
 import com.txl.mebot.data.trading.TradingPosition
 import com.txl.mebot.data.trading.TradingPositionDetails
 import com.txl.mebot.data.trading.TradingPositionKey
 import com.txl.mebot.data.trading.TradingPositionPlan
+import com.txl.mebot.data.trading.TradingPositionReasons
 import com.txl.mebot.data.trading.TradingTrend
 import com.txl.mebot.data.trading.TradingTrendDirection
 import com.txl.mebot.data.trading.news.TradingNewsChannel
 import com.txl.mebot.data.trading.news.TradingNewsStory
+import com.txl.mebot.data.trading.reviewOrders
 import java.time.Duration
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.android.asCoroutineDispatcher
+import kotlinx.coroutines.channels.Channel
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -82,6 +105,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowChoreographer
+import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "w393dp-h852dp-xhdpi")
@@ -142,17 +166,94 @@ class TradingHeaderTouchTest {
     }
 
     @Test
+    @Config(application = MebotApplication::class)
+    fun systemBackTogglesTradingDrawersAndTheHomeButtonReturnsHome() = withScrollTestClock {
+        val application = ApplicationProvider.getApplicationContext<MebotApplication>()
+        val model = TradingViewModel(application)
+        val backEvents = Channel<Unit>(Channel.BUFFERED)
+        var homeReturns = 0
+        withTradingContent(content = {
+            BackHandler { backEvents.trySend(Unit) }
+            TradingDrawer(model, TradingContract.BTC, null, null, emptySet(), backEvents) { openContracts, openNews ->
+                Column {
+                    TradingHeader(TradingState(), onReturnHome = { homeReturns++ }, onOpenContracts = openContracts)
+                    TradingNoteAndNews("", emptyList(), onOpenNews = openNews, onEdit = {})
+                }
+            }
+        }) { activity, _ ->
+            val host = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ComposeView
+            val watchlistTitle = activity.getString(R.string.trading_watchlist_title)
+            val closeNews = activity.getString(R.string.close_panel)
+            fun nodesAfterBack(): List<SemanticsNode> {
+                activity.onBackPressedDispatcher.onBackPressed()
+                return settledTradingNodes(host)
+            }
+            fun List<SemanticsNode>.showsText(label: String) =
+                any { it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text == label } == true }
+            fun List<SemanticsNode>.describes(label: String) =
+                any { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true }
+
+            assertTrue(nodesAfterBack().text(watchlistTitle).boundsInWindow.width > 0)
+            assertTrue(!nodesAfterBack().showsText(watchlistTitle))
+
+            settledTradingNodes(host).text(activity.getString(R.string.trading_news)).performClick()
+            assertTrue(settledTradingNodes(host).describes(closeNews))
+            assertTrue(!nodesAfterBack().describes(closeNews))
+            assertTrue(nodesAfterBack().showsText(watchlistTitle))
+            val page = nodesAfterBack()
+            assertTrue(!page.showsText(watchlistTitle))
+            assertEquals(0, homeReturns)
+
+            tap(activity.window.decorView, page.described(activity.getString(R.string.return_home)).boundsInWindow.center)
+            assertEquals(1, homeReturns)
+        }
+    }
+
+    @Test
+    @Config(application = MebotApplication::class)
+    fun theDrawerTitleCanBeEditedAndEllipsizesAfterTwoLines() = withScrollTestClock {
+        val model = TradingViewModel(ApplicationProvider.getApplicationContext<MebotApplication>())
+        val backEvents = Channel<Unit>(Channel.BUFFERED)
+        withTradingContent(content = {
+            TradingDrawer(model, TradingContract.BTC, null, null, emptySet(), backEvents) { _, _ -> }
+        }) { activity, _ ->
+            val host = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ComposeView
+            val title = "先等趋势明朗，再按计划处理已经出现的交易机会。".repeat(4)
+            assertTrue(backEvents.trySend(Unit).isSuccess)
+            settledTradingNodes(host).text(activity.getString(R.string.trading_watchlist_title)).performClick()
+            settledTradingNodes(host)
+
+            val dialog = checkNotNull(ShadowDialog.getLatestDialog())
+            val editor = dialog.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ViewGroup
+            val setTitle = settledTradingNodes(editor).firstNotNullOf {
+                it.config.getOrNull(SemanticsActions.SetText)?.action
+            }
+            assertTrue(setTitle(AnnotatedString(title)))
+            settledTradingNodes(editor).text(activity.getString(R.string.trading_watchlist_save_heading)).performClick()
+
+            val titleNode = settledTradingNodes(host).text(title)
+            val layouts = mutableListOf<TextLayoutResult>()
+            assertTrue(titleNode.config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(layouts) == true)
+            val layout = layouts.single()
+            assertEquals(2, layout.lineCount)
+            assertTrue(layout.isLineEllipsized(1))
+            assertEquals(title, model.watchlistTitle.value)
+        }
+    }
+
+    @Test
     fun watchlistCardShowsTheAssetPriceAndChangeOnOneLine() {
         val contract = TradingContract("1000PEPEUSDT", "1000PEPE", 7)
         val quote = MarketQuote(0.0035421, -12.35)
+        val latestPrice = 0.0035482
         var selections = 0
         withTradingContent(content = {
             Box(Modifier.width(274.dp)) {
-                TradingContractCard(contract, quote, active = false, hasPosition = true) { selections++ }
+                TradingContractCard(contract, quote, active = true, hasPosition = true, price = latestPrice) { selections++ }
             }
         }) { activity, nodes ->
             val asset = nodes.text("1000PEPE").boundsInWindow
-            val price = nodes.text(formatPrice(quote.lastPrice, contract.priceDecimals)).boundsInWindow
+            val price = nodes.text(formatPrice(latestPrice, contract.priceDecimals)).boundsInWindow
             val change = nodes.described(
                 activity.getString(R.string.trading_change_24h, formatTradingChange(quote.changePercent24h)),
             ).boundsInWindow
@@ -378,61 +479,153 @@ class TradingHeaderTouchTest {
     }
 
     @Test
-    fun chartActionsShareTheTextButtonHeightAndKeepTheAlarmClickable() {
+    fun chartActionsAlignOnOneRowWithPushStatusOnTheRight() {
         var alertOpens = 0
-        val trend = TradingTrend(TradingTrendDirection.SIDEWAYS, "", "")
-        for (fontScale in listOf(1f, 1.5f)) {
+        val contract = TradingContract("BTCUSDT", "BTC", 2)
+        for ((fontScale, onlyCurrentPosition) in listOf(1f to true, 1.5f to false)) {
+            val direction = if (onlyCurrentPosition) TradingTrendDirection.BEARISH else TradingTrendDirection.SIDEWAYS
+            val trend = TradingTrend(direction, "", "")
             withTradingContent(content = {
                 val density = LocalDensity.current
                 CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale)) {
                     TradingChartActions(
-                        trend = Result.success(trend), onlyCurrentPosition = true, hasActiveAlerts = true,
+                        contract = contract,
+                        trend = Result.success(trend), onlyCurrentPosition = onlyCurrentPosition, hasActiveAlerts = true,
+                        pushStatus = TradingPushStatus.UNCONFIRMED,
                         onShowTrend = {}, onToggleFillScope = {}, onShowPriceAlerts = { alertOpens++ },
+                        onRetryPush = {},
                     )
                 }
             }) { activity, nodes ->
                 fun buttonFor(node: SemanticsNode) = generateSequence(node) { it.parent }
                     .first { it.config.getOrNull(SemanticsActions.OnClick) != null }
                 val trendLabel = activity.getString(
-                    R.string.trading_trend_button, activity.getString(R.string.trading_trend_sideways),
+                    R.string.trading_trend_button, activity.getString(direction.label),
                 )
-                val trendBounds = buttonFor(nodes.text(trendLabel)).boundsInWindow
-                val scopeBounds = buttonFor(nodes.text(activity.getString(R.string.trading_fill_scope_current))).boundsInWindow
+                val trendText = nodes.text(trendLabel)
+                val trendBounds = buttonFor(trendText).boundsInWindow
+                assertEquals(
+                    if (direction == TradingTrendDirection.BEARISH) TradingBackground else TradingColors.onSurface,
+                    trendText.textColor(),
+                )
+                val scopeLabel = activity.getString(if (onlyCurrentPosition) R.string.trading_fill_scope_current else R.string.trading_fill_scope_all)
+                val scope = nodes.text(scopeLabel)
+                val scopeBounds = buttonFor(scope).boundsInWindow
+                val styledLetters = scope.config[SemanticsProperties.Text].single().spanStyles
+                assertEquals(
+                    listOf(Triple(0, 1, TradingUp), Triple(2, 3, TradingDown)),
+                    styledLetters.map { Triple(it.start, it.end, it.item.color) },
+                )
                 val alarm = buttonFor(nodes.described("价格提醒"))
                 val alarmBounds = alarm.boundsInWindow
+                val tradeBounds = buttonFor(nodes.text(activity.getString(R.string.trading_binance_trade))).boundsInWindow
+                val pushBounds = buttonFor(nodes.text(activity.getString(R.string.trading_push_unconfirmed))).boundsInWindow
                 assertEquals(trendBounds.top, scopeBounds.top, 1f)
                 assertEquals(trendBounds.bottom, scopeBounds.bottom, 1f)
                 assertEquals(scopeBounds.top, alarmBounds.top, 1f)
                 assertEquals(scopeBounds.bottom, alarmBounds.bottom, 1f)
+                assertEquals(alarmBounds.top, tradeBounds.top, 1f)
+                assertEquals(alarmBounds.bottom, tradeBounds.bottom, 1f)
+                assertTrue(alarmBounds.right < tradeBounds.left)
+                assertEquals(tradeBounds.top, pushBounds.top, 1f)
+                assertEquals(tradeBounds.bottom, pushBounds.bottom, 1f)
+                assertTrue(tradeBounds.right < pushBounds.left)
+                assertEquals(activity.window.decorView.width - 8f * activity.resources.displayMetrics.density, pushBounds.right, 1f)
                 assertEquals(32f * activity.resources.displayMetrics.density, alarmBounds.width, 1f)
                 assertEquals("有正在监控的价格提醒", alarm.config.getOrNull(SemanticsProperties.StateDescription))
                 tap(activity.window.decorView, alarmBounds.center)
+                tap(activity.window.decorView, tradeBounds.center)
+                val tradeIntent = shadowOf(activity).nextStartedActivity
+                assertEquals(contract.symbol, tradeIntent?.data?.getQueryParameter("symbol"))
             }
         }
         assertEquals(2, alertOpens)
     }
 
     @Test
-    fun candleDetailsCoverTheChartButtonsAndTheirTouchTargets() {
-        var trendClicks = 0
-        val details = mutableStateOf<TradingCandleDetails?>(
-            TradingCandleDetails(1_795_318_400_000L, 43.33, 43.50, 43.29, 43.39, onLeft = true),
-        )
+    fun chartDrawingIconCancelsDrawingAndReturnsToThePencil() = withScrollTestClock {
+        val tool = mutableStateOf<DrawingTool?>(DrawingTool.entries.first())
         withTradingContent(content = {
-            Box(Modifier.size(340.dp, 250.dp)) {
-                Box(Modifier.padding(start = 7.dp, top = 20.dp).size(120.dp, 52.dp).clickable { trendClicks++ }) {
-                    Text("趋势：空")
+            ChartControls(
+                interval = TradingInterval.M15, pendingInterval = null, tool = tool.value,
+                canDraw = true, hasLines = false, onInterval = {}, onTool = { tool.value = it }, onShowLines = {},
+            )
+        }) { activity, nodes ->
+            val cancel = nodes.described(activity.getString(R.string.trading_chart_cancel_draw))
+            tap(activity.window.decorView, cancel.boundsInWindow.center)
+            assertNull(tool.value)
+
+            val host = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ComposeView
+            val pencil = settledTradingNodes(host).described(activity.getString(R.string.trading_chart_draw))
+            assertTrue(pencil.boundsInWindow.width > 0)
+        }
+    }
+
+    @Test
+    fun mainChartUsesShortHourLabelsAndWidensTheMinuteTabsBesideTheDrawingButton() = withScrollTestClock {
+        val expected = listOf(
+            TradingInterval.M1, TradingInterval.M5, TradingInterval.M15, TradingInterval.H1,
+            TradingInterval.H4, TradingInterval.D1, TradingInterval.D3, TradingInterval.W1,
+        )
+        val expectedLabels = listOf("1分", "5分", "15分", "1h", "4h", "日线", "3日", "周线")
+        val taps = mutableListOf<TradingInterval>()
+        withTradingContent(content = {
+            val density = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(density.density, 1.35f)) {
+                Box(Modifier.width(360.dp)) {
+                    ChartControls(
+                        interval = TradingInterval.H1, pendingInterval = null, tool = null,
+                        canDraw = true, hasLines = false, onInterval = { taps += it }, onTool = {}, onShowLines = {},
+                    )
                 }
-                TradingCandleDetailsLayer(details, TradingInterval.H1, priceDecimals = 2)
             }
         }) { activity, nodes ->
-            for (label in listOf("开", "高", "低", "收")) assertTrue(nodes.text(label).boundsInWindow.height > 0)
-            assertTrue(nodes.text(formatPrice(43.39, 2)).boundsInWindow.width > 0)
-            val point = nodes.text("开").boundsInWindow.center
-            val button = nodes.first { it.config.getOrNull(SemanticsActions.OnClick) != null }.boundsInWindow
-            assertTrue(button.contains(point))
-            tap(activity.window.decorView, point)
-            assertEquals(0, trendClicks)
+            val labels = nodes.flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }.map { it.text }
+            assertEquals(expectedLabels, labels)
+            val pencil = nodes.described(activity.getString(R.string.trading_chart_draw)).boundsInWindow
+            val density = activity.resources.displayMetrics.density
+            for ((index, label) in expectedLabels.withIndex()) {
+                val tab = generateSequence(nodes.text(label)) { it.parent }
+                    .first { it.config.getOrNull(SemanticsActions.OnClick) != null }
+                val bounds = tab.boundsInWindow
+                val minimumWidth = if (index < 3) 38f * density else 34f * density
+                assertTrue(bounds.width >= minimumWidth)
+                assertEquals(tab.size.width.toFloat(), bounds.width, 1f)
+                assertTrue(bounds.right <= pencil.left)
+                tap(activity.window.decorView, Offset(bounds.right - 2f, bounds.center.y))
+            }
+            assertEquals(expected, taps)
+        }
+    }
+
+    @Test
+    fun chartActionsScrollOnNarrowScreensWithPushStatusStillInPlace() = withScrollTestClock {
+        withTradingContent(content = {
+            Box(Modifier.fillMaxSize()) {
+                TradingChartActions(
+                    contract = TradingContract.BTC,
+                    trend = Result.success(TradingTrend(TradingTrendDirection.SIDEWAYS, "", "")),
+                    onlyCurrentPosition = true, hasActiveAlerts = false, pushStatus = TradingPushStatus.CONNECTED,
+                    onShowTrend = {}, onToggleFillScope = {}, onShowPriceAlerts = {}, onRetryPush = {},
+                    modifier = Modifier.width(180.dp),
+                )
+            }
+        }) { activity, nodes ->
+            val status = nodes.text(activity.getString(R.string.trading_push_connected))
+            val statusBounds = status.boundsInWindow
+            val scroller = nodes.single { it.config.getOrNull(SemanticsProperties.HorizontalScrollAxisRange) != null }
+            val range = scroller.config[SemanticsProperties.HorizontalScrollAxisRange]
+            val bounds = scroller.boundsInWindow
+            assertTrue(range.maxValue() > 0)
+            repeat(3) {
+                drag(
+                    activity.window.decorView,
+                    Offset(bounds.right - 6f, bounds.center.y), Offset(bounds.left + 6f, bounds.center.y),
+                )
+            }
+            assertEquals(range.maxValue(), range.value(), 1f)
+            assertEquals(statusBounds, status.boundsInWindow)
+            assertTrue(nodes.text(activity.getString(R.string.trading_binance_trade)).boundsInWindow.width > 0)
         }
     }
 
@@ -443,7 +636,11 @@ class TradingHeaderTouchTest {
         val key = TradingPositionKey("account", "open", contract.symbol)
         val details = TradingPositionDetails(position, key, key, openingFill = null, trendAtOpen = TradingTrendDirection.BEARISH)
         withTradingContent(content = {
-            TradingPositionCard(contract, details, TradingPositionPlan(), markPrice = null) {}
+            TradingPositionCard(
+                contract, details, TradingPositionPlan(), markPrice = null,
+                openingReason = null, editorFocus = remember { TradingReasonEditorFocus() },
+                onSaveOpeningReason = { _, saved -> saved(true) },
+            ) {}
         }) { activity, nodes ->
             val direction = nodes.text(activity.getString(R.string.trading_position_long))
             val trend = nodes.text(activity.getString(R.string.trading_trend_button, activity.getString(R.string.trading_trend_bearish)))
@@ -489,7 +686,7 @@ class TradingHeaderTouchTest {
         var newsOpens = 0
         withTradingContent(content = {
             TradingNoteAndNews(
-                note = "", latestNews = emptyList(), pushStatus = TradingPushStatus.OFFLINE,
+                note = "", latestNews = emptyList(),
                 onOpenNews = { newsOpens++ }, onEdit = { opens++ },
             )
         }) { activity, nodes ->
@@ -501,8 +698,47 @@ class TradingHeaderTouchTest {
             assertTrue(card.height >= 48f * activity.resources.displayMetrics.density)
             tap(activity.window.decorView, Offset(card.right - 3f, card.center.y))
             assertEquals(1, opens)
-            tap(activity.window.decorView, nodes.text(activity.getString(R.string.trading_push_offline)).boundsInWindow.center)
+            tap(activity.window.decorView, nodes.text(activity.getString(R.string.trading_news)).boundsInWindow.center)
             assertEquals(1, opens)
+            assertEquals(1, newsOpens)
+        }
+    }
+
+    @Test
+    fun tappingUnconfirmedPushRetriesWithoutOpeningTheNewsDrawer() {
+        val story = TradingNewsStory(
+            "story", TradingNewsChannel.MAIN, "方程式新闻的测试内容".repeat(5), 1L, null,
+        )
+        var retries = 0
+        var newsOpens = 0
+        withTradingContent(content = {
+            Column {
+                TradingNoteAndNews(
+                    note = "", latestNews = listOf(story), onOpenNews = { newsOpens++ }, onEdit = {},
+                )
+                TradingChartActions(
+                    contract = TradingContract.BTC,
+                    trend = Result.success(null), onlyCurrentPosition = true, hasActiveAlerts = false,
+                    pushStatus = TradingPushStatus.UNCONFIRMED,
+                    onShowTrend = {}, onToggleFillScope = {}, onShowPriceAlerts = {}, onRetryPush = { retries++ },
+                )
+            }
+        }) { activity, nodes ->
+            val view = activity.window.decorView
+            fun buttonFor(node: SemanticsNode) = generateSequence(node) { it.parent }
+                .first { it.config.getOrNull(SemanticsActions.OnClick) != null }
+            val retry = buttonFor(nodes.text(activity.getString(R.string.trading_push_unconfirmed)))
+            val headline = nodes.text(story.title)
+            val newsCard = buttonFor(headline)
+            assertTrue(newsCard.boundsInWindow.bottom < retry.boundsInWindow.top)
+            assertEquals(activity.getString(R.string.trading_push_retry_action), retry.config[SemanticsActions.OnClick].label)
+
+            tap(view, retry.boundsInWindow.center)
+            assertEquals(1, retries)
+            assertEquals(0, newsOpens)
+
+            tap(view, headline.boundsInWindow.center)
+            assertEquals(1, retries)
             assertEquals(1, newsOpens)
         }
     }
@@ -511,7 +747,7 @@ class TradingHeaderTouchTest {
     fun notePreviewNumbersNonblankLinesWithoutChangingPricesOrDuplicatingNumbers() {
         val note = "观察原油\n\n7、等待确认\r\n1.25% 时再看"
         withTradingContent(content = {
-            TradingNoteAndNews(note, emptyList(), TradingPushStatus.CONNECTED, onOpenNews = {}, onEdit = {})
+            TradingNoteAndNews(note, emptyList(), onOpenNews = {}, onEdit = {})
         }) { _, nodes ->
             assertTrue(nodes.text("1. 观察原油\n2. 等待确认\n3. 1.25% 时再看").boundsInWindow.height > 0)
         }
@@ -526,18 +762,20 @@ class TradingHeaderTouchTest {
         withTradingContent(content = {
             Box(Modifier.width(360.dp)) {
                 TradingNoteAndNews(
-                    note, listOf(alert, main, finance), TradingPushStatus.CONNECTED, onOpenNews = {}, onEdit = {},
+                    note, listOf(alert, main, finance), onOpenNews = {}, onEdit = {},
                 )
             }
         }) { activity, nodes ->
             val content = nodes.text("1. 观察\n2. 等待\n3. 回踩\n4. 收盘").boundsInWindow
             assertTrue(nodes.text(alert.title).boundsInWindow.bottom < nodes.text(main.title).boundsInWindow.top)
-            val fcm = nodes.text(activity.getString(R.string.trading_push_connected)).boundsInWindow
+            assertEquals(Color(0xFF72E3A2), nodes.text(alert.title).textColor())
+            assertEquals(Color(0xFFFFC45C), nodes.text(main.title).textColor())
+            assertEquals(TradingColors.onSurface, nodes.text(finance.title).textColor())
             fun cardAt(point: Offset) = nodes.single {
                 it.config.getOrNull(SemanticsActions.OnClick) != null && it.boundsInWindow.contains(point)
             }.boundsInWindow
             val noteCard = cardAt(content.center)
-            val newsCard = cardAt(fcm.center)
+            val newsCard = cardAt(nodes.text(alert.title).boundsInWindow.center)
             val padding = 6f * activity.resources.displayMetrics.density
             assertEquals(newsCard.top, noteCard.top, 1f)
             assertEquals(newsCard.bottom, noteCard.bottom, 1f)
@@ -556,7 +794,7 @@ class TradingHeaderTouchTest {
         withTradingContent(content = {
             Box(Modifier.width(360.dp)) {
                 TradingNoteAndNews(
-                    content, listOf(main, tradfi), TradingPushStatus.CONNECTED,
+                    content, listOf(main, tradfi),
                     onOpenNews = { newsOpens++ }, onEdit = { opens++ },
                 )
             }
@@ -564,15 +802,12 @@ class TradingHeaderTouchTest {
             val note = nodes.text(numberedTradingNote(content))
             val news = nodes.text("主频道快讯测试")
             val finance = nodes.text(tradfi.title)
-            val pushStatus = nodes.text(activity.getString(R.string.trading_push_connected))
             val layouts = mutableListOf<TextLayoutResult>()
             assertTrue(note.config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(layouts) == true)
             val layout = layouts.single()
             assertTrue(note.boundsInWindow.right < news.boundsInWindow.left)
             assertTrue(note.boundsInWindow.right < finance.boundsInWindow.left)
             assertTrue(news.boundsInWindow.bottom < finance.boundsInWindow.top)
-            assertTrue(finance.boundsInWindow.bottom < pushStatus.boundsInWindow.top)
-            assertTrue(finance.boundsInWindow.left < pushStatus.boundsInWindow.left)
             assertTrue(layout.lineCount > 7)
             assertEquals(layout.getLineBottom(6), note.boundsInWindow.height, 2f)
             tap(activity.window.decorView, note.boundsInWindow.center)
@@ -584,19 +819,14 @@ class TradingHeaderTouchTest {
     }
 
     @Test
-    @OptIn(InternalComposeUiApi::class)
-    fun directSwipesScrollTheNoteInsideTheTradingListAndATapOpensTheEditor() = WindowRecomposerPolicy.withFactory({ view ->
-        view.createLifecycleAwareWindowRecomposer(
-            Handler(Looper.getMainLooper()).asCoroutineDispatcher() + AndroidUiFrameClock(Choreographer.getInstance()),
-        )
-    }) {
-        val content = (1..40).joinToString("\n") { "观察第 ${it} 项" }
+    fun noteSwipesStayInTheCardAtTheEndAndATapOpensTheEditor() = withScrollTestClock {
+        val content = (1..9).joinToString("\n") { "观察第 ${it} 项" }
         val page = LazyListState()
         var edits = 0
         withTradingContent(content = {
             LazyColumn(state = page, modifier = Modifier.fillMaxSize()) {
                 item {
-                    TradingNoteAndNews(content, emptyList(), TradingPushStatus.CONNECTED, onOpenNews = {}, onEdit = { edits++ })
+                    TradingNoteAndNews(content, emptyList(), onOpenNews = {}, onEdit = { edits++ })
                 }
                 item { Spacer(Modifier.height(1000.dp)) }
             }
@@ -613,9 +843,15 @@ class TradingHeaderTouchTest {
             drag(view, start, end)
             val afterSwipeUp = noteScroll.value()
             assertTrue(afterSwipeUp > 0f)
+            assertEquals(noteScroll.maxValue(), afterSwipeUp, 1f)
             assertEquals(0, page.firstVisibleItemIndex)
             assertEquals(0, page.firstVisibleItemScrollOffset)
             assertEquals(0, edits)
+
+            val lowerPadding = Offset(frame.center.x, card.boundsInWindow.bottom - 2f)
+            drag(view, lowerPadding, end)
+            assertEquals(afterSwipeUp, noteScroll.value(), 1f)
+            assertEquals(0, page.firstVisibleItemScrollOffset)
 
             drag(view, end, start)
             assertTrue(noteScroll.value() < afterSwipeUp)
@@ -624,6 +860,354 @@ class TradingHeaderTouchTest {
 
             tap(view, frame.center)
             assertEquals(1, edits)
+
+            val newsX = nodes.text(activity.getString(R.string.trading_news)).boundsInWindow.center.x
+            drag(view, Offset(newsX, start.y), Offset(newsX, end.y))
+            assertTrue(page.firstVisibleItemIndex > 0 || page.firstVisibleItemScrollOffset > 0)
+        }
+    }
+
+    @Test
+    fun openingReasonSavesWhileHeldAndOnlyClosingReasonIsEditableInReview() = withScrollTestClock {
+        val contract = TradingContract.HYPE
+        val position = TradingPosition("LONG", "BOTH", 1L, "20", "63.341", "64.269", "18.56")
+        val key = TradingPositionKey("review-account", "BOTH:LONG:fill:1", contract.symbol)
+        val details = TradingPositionDetails(position, key, key, openingFill = null, trendAtOpen = null)
+        val saved = mutableStateOf(TradingPositionReasons())
+        val reviewing = mutableStateOf(false)
+        val openingWrites = mutableListOf<String>()
+        val closingWrites = mutableListOf<String>()
+        var planOpens = 0
+        var pageBacks = 0
+        withTradingContent(content = {
+            val editorFocus = remember { TradingReasonEditorFocus() }
+            BackHandler { pageBacks++ }
+            Box(Modifier.fillMaxSize().background(TradingBackground).finishReasonEditingOnOutsideTouch(editorFocus)) {
+                if (reviewing.value) TradingReviewReasons(saved.value, editorFocus) { reason, onSaved ->
+                    closingWrites += reason
+                    saved.value = saved.value.copy(closing = reason)
+                    onSaved(true)
+                }
+                else TradingPositionCard(
+                    contract, details, TradingPositionPlan(), markPrice = null,
+                    openingReason = saved.value.opening, editorFocus = editorFocus, onSaveOpeningReason = { reason, onSaved ->
+                        openingWrites += reason
+                        saved.value = saved.value.copy(opening = reason)
+                        onSaved(true)
+                    },
+                ) { planOpens++ }
+            }
+        }) { activity, nodes ->
+            val openingEditor = nodes.single { it.config.getOrNull(SemanticsActions.SetText) != null }
+            val closingLabel = activity.getString(R.string.trading_position_closing_reason)
+            assertTrue(nodes.none { node ->
+                node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == closingLabel } == true
+            })
+            val direction = nodes.text(activity.getString(R.string.trading_position_long))
+            val body = generateSequence(direction) { it.parent }
+                .first { it.config.getOrNull(SemanticsActions.OnClick) != null }.boundsInWindow
+            val openingRow = openingEditor.boundsInWindow
+            assertTrue(openingRow.bottom <= body.top)
+            val density = activity.resources.displayMetrics.density
+            assertEquals(12f * density, body.right - openingRow.right, 1f)
+
+            val view = activity.window.decorView
+            val margin = 4f * density
+            fun borderColors(): List<Int> {
+                val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+                try {
+                    view.draw(Canvas(bitmap))
+                    val insetX = (body.left + margin).toInt()
+                    val fill = bitmap.getPixel(insetX, body.center.y.toInt())
+                    assertTrue(fill != TradingBackground.toArgb())
+                    assertEquals(fill, bitmap.getPixel(insetX, openingRow.center.y.toInt()))
+                    assertEquals(fill, bitmap.getPixel(insetX, body.top.toInt()))
+                    assertEquals(fill, bitmap.getPixel((body.right - margin).toInt(), openingRow.center.y.toInt()))
+                    return ((body.left + 12f * density).toInt()..(body.right - 12f * density).toInt() step 4).flatMap { x ->
+                        listOf(
+                            bitmap.getPixel(x, (openingRow.top - 4f * density).toInt()),
+                            bitmap.getPixel(x, (body.bottom - density).toInt()),
+                        )
+                    }
+                } finally {
+                    bitmap.recycle()
+                }
+            }
+            val firstBorder = borderColors()
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(1200))
+            val nextBorder = borderColors()
+            val gold = Color(0xFFFFC45C).toArgb()
+            assertTrue(firstBorder.count { it == gold } > firstBorder.size / 2)
+            assertTrue(nextBorder.count { it == gold } > nextBorder.size / 2)
+            assertTrue(firstBorder != nextBorder)
+
+            val opening = "等到趋势确认"
+            val closing = "达到计划价位"
+            tap(view, openingRow.center)
+            assertEquals(0, planOpens)
+            assertTrue(openingEditor.config[SemanticsActions.SetText].action?.invoke(AnnotatedString(opening)) == true)
+            val host = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ComposeView
+            val editing = settledTradingNodes(host)
+            assertTrue(editing.none { node -> node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == "保存理由" } == true })
+            assertTrue(openingWrites.isEmpty())
+            tap(view, Offset(body.center.x, body.bottom + 12f * density))
+            val afterOutsideTouch = settledTradingNodes(host)
+            assertEquals(listOf(opening), openingWrites)
+            tap(view, direction.boundsInWindow.center)
+            assertEquals(1, planOpens)
+
+            val liveEditor = afterOutsideTouch.single { it.config.getOrNull(SemanticsActions.SetText) != null }
+            val revisedOpening = "等到趋势确认再开单"
+            tap(view, liveEditor.boundsInWindow.center)
+            assertTrue(liveEditor.config[SemanticsActions.SetText].action?.invoke(AnnotatedString(revisedOpening)) == true)
+            settledTradingNodes(host)
+            activity.onBackPressedDispatcher.onBackPressed()
+            settledTradingNodes(host)
+            assertEquals(0, pageBacks)
+            assertEquals(TradingPositionReasons(opening = revisedOpening), saved.value)
+            assertEquals(listOf(opening, revisedOpening), openingWrites)
+            activity.onBackPressedDispatcher.onBackPressed()
+            assertEquals(1, pageBacks)
+
+            reviewing.value = true
+            val review = settledTradingNodes(host)
+            val closingEditor = review.single { it.config.getOrNull(SemanticsActions.SetText) != null }
+            val openingTitle = review.text(activity.getString(R.string.trading_position_opening_reason))
+            val openingText = review.text(revisedOpening)
+            val closingTitle = review.text(closingLabel)
+            assertTrue(openingText.boundsInWindow.bottom < closingTitle.boundsInWindow.top)
+            assertTrue(closingTitle.boundsInWindow.bottom < closingEditor.boundsInWindow.top)
+            assertEquals(closingTitle.boundsInWindow.left, closingEditor.boundsInWindow.left, 1f)
+            assertTrue(closingEditor.config[SemanticsProperties.ContentDescription].contains(closingLabel))
+
+            fun fontSizeOf(node: SemanticsNode) = mutableListOf<TextLayoutResult>().let { layouts ->
+                assertTrue(node.config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(layouts) == true)
+                layouts.single().layoutInput.style.fontSize
+            }
+            assertEquals(TradingTypography.labelMedium.fontSize, fontSizeOf(openingTitle))
+            assertEquals(fontSizeOf(openingTitle), fontSizeOf(closingTitle))
+
+            val reviewBitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+            try {
+                view.draw(Canvas(reviewBitmap))
+                val insideCard = (openingTitle.boundsInWindow.left - 3f * density).toInt()
+                for (node in listOf(openingTitle, openingText, closingTitle, closingEditor)) {
+                    assertEquals(
+                        TradingColors.surfaceContainer.toArgb(),
+                        reviewBitmap.getPixel(insideCard, node.boundsInWindow.center.y.toInt()),
+                    )
+                }
+            } finally {
+                reviewBitmap.recycle()
+            }
+
+            tap(view, closingEditor.boundsInWindow.center)
+            assertTrue(closingEditor.config[SemanticsActions.SetText].action?.invoke(AnnotatedString(closing)) == true)
+            fun dispatchImeInsets(bottom: Int) {
+                val type = WindowInsetsCompat.Type.ime()
+                val insets = WindowInsetsCompat.Builder()
+                    .setInsets(type, Insets.of(0, 0, 0, bottom)).setVisible(type, bottom > 0).build()
+                ViewCompat.dispatchApplyWindowInsets(host.getChildAt(0), insets)
+                settledTradingNodes(host)
+            }
+            dispatchImeInsets(360)
+            assertTrue(closingWrites.isEmpty())
+            dispatchImeInsets(0)
+            assertEquals(listOf(closing), closingWrites)
+            assertEquals(TradingPositionReasons(revisedOpening, closing), saved.value)
+            val savedEditor = settledTradingNodes(host).single { it.config.getOrNull(SemanticsActions.SetText) != null }
+            assertEquals(TradingTypography.bodySmall.fontSize, fontSizeOf(openingText))
+            assertEquals(fontSizeOf(openingText), fontSizeOf(savedEditor))
+        }
+    }
+
+    @Test
+    fun reviewControlsShowSixPeriodsAndACompactUnitButton() = withScrollTestClock {
+        val selected = mutableStateOf(TradingInterval.H1)
+        val inUsdt = mutableStateOf(false)
+        withTradingContent(content = {
+            val density = LocalDensity.current
+            // The review uses 94% of the Find X10's 360 dp screen width.
+            CompositionLocalProvider(LocalDensity provides Density(density.density, 1.35f)) {
+                Box(Modifier.width(338.dp)) {
+                    TradingReviewChartControls(
+                        selected.value, inUsdt.value, onSelect = { selected.value = it },
+                        onToggleUnit = { inUsdt.value = !inUsdt.value },
+                    )
+                }
+            }
+        }) { activity, nodes ->
+            val labels = nodes.flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }.map { it.text }
+            assertEquals(listOf("1分", "5分", "15分", "1小时", "4小时", "1天", "U"), labels)
+            val decor = activity.window.decorView
+            val host = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ComposeView
+            fun verifyUnitButton(currentNodes: List<SemanticsNode>, unit: String): Offset {
+                val dayTab = currentNodes.text("1天")
+                val button = generateSequence(currentNodes.text(unit)) { it.parent }
+                    .first { it.config.getOrNull(SemanticsActions.OnClick) != null }
+                assertTrue(button.size.width <= 44 * activity.resources.displayMetrics.density)
+                assertEquals(dayTab.size.width.toFloat(), dayTab.boundsInWindow.width, 1f)
+                assertTrue(dayTab.boundsInWindow.right <= button.boundsInWindow.left)
+                return button.boundsInWindow.center
+            }
+            val showUsdt = verifyUnitButton(nodes, "U")
+            tap(decor, nodes.text("15分").boundsInWindow.center)
+            assertEquals(TradingInterval.M15, selected.value)
+            tap(decor, showUsdt)
+            assertTrue(inUsdt.value)
+            val usdtNodes = settledTradingNodes(host)
+            val showCoin = verifyUnitButton(usdtNodes, "币量")
+            tap(decor, usdtNodes.text("1天").boundsInWindow.center)
+            assertEquals(TradingInterval.D1, selected.value)
+            tap(decor, showCoin)
+            assertTrue(!inUsdt.value)
+            assertEquals(TradingInterval.D1, selected.value)
+        }
+    }
+
+    @Test
+    fun reviewChartSendsTheFocusAndPositionRangeAndCanAppendNewerCandles() = withScrollTestClock {
+        val open = 1_795_820_303_000L
+        val close = open + 1_145_000L
+        val next = TradingCandle("1h", close + 3_600_000, 64.0, 65.0, 63.0, 64.5, 10.0, TradingContract.HYPE.symbol)
+        var requestedAfter: Long? = null
+        withTradingContent(content = {
+            TradingChart(
+                contract = TradingContract.HYPE, interval = TradingInterval.H1, bars = emptyList(),
+                tool = null, fills = emptyList(), onFill = {}, onLine = { _, _ -> },
+                onOlder = { _, _, _ -> TradingHistory(emptyList(), false) },
+                modifier = Modifier.fillMaxSize(), focusTime = open, positionRange = open..close,
+                hasLater = true,
+                onNewer = { contract, interval, after ->
+                    assertEquals(TradingContract.HYPE, contract)
+                    assertEquals(TradingInterval.H1, interval)
+                    requestedAfter = after
+                    TradingHistory(listOf(next))
+                },
+            )
+        }) { activity, _ ->
+            val webView = checkNotNull(activity.window.decorView.chartWebView())
+            val bridge = shadowOf(webView).getJavascriptInterface("TradingHost")
+            val dispatch = bridge.javaClass.getMethod("event", String::class.java).apply { isAccessible = true }
+            dispatch.invoke(bridge, """{"type":"ready"}""")
+            shadowOf(Looper.getMainLooper()).idle()
+
+            val script = shadowOf(webView).lastEvaluatedJavascript
+            val payload = JSONObject(script.removePrefix("window.tradeChart.update(").removeSuffix(")"))
+            assertEquals(open, payload.getLong("focusTime"))
+            val range = payload.getJSONObject("positionRange")
+            assertEquals(open, range.getLong("start"))
+            assertEquals(close, range.getLong("end"))
+            val window = payload.getJSONObject("window")
+            assertTrue(window.getBoolean("hasLater"))
+            val revision = window.getLong("revision")
+            dispatch.invoke(bridge, """{"type":"newer","id":7,"time":$close,"interval":"1h","revision":$revision}""")
+            val host = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ComposeView
+            settledTradingNodes(host)
+
+            assertEquals(close, requestedAfter)
+            val result = shadowOf(webView).lastEvaluatedJavascript
+            assertTrue(result.startsWith("window.tradeChart.history("))
+            val args = JSONArray("[" + result.removePrefix("window.tradeChart.history(").removeSuffix(")") + "]")
+            assertEquals(7, args.getInt(0))
+            assertEquals(next.time, args.getJSONArray(1).getJSONObject(0).getLong("timestamp"))
+            assertTrue(!args.getBoolean(3))
+        }
+    }
+
+    @Test
+    fun reviewChartShowsOneQuantityPerOrderAndSwitchesUnitsWithoutReplacingTheWindow() = withScrollTestClock {
+        val first = TradingFill("review", 1, 10, 1000, "BUY", "BOTH", "64.25", "12.25", "0")
+        val fills = listOf(
+            first,
+            first.copy(tradeId = 2, time = 1100, price = "64.50", quantity = "7.75", reason = "开仓依据"),
+            first.copy(tradeId = 3, orderId = 11, time = 1500, side = "SELL", price = "65.25", quantity = "20"),
+        )
+        val orders = reviewOrders(fills)
+        val position = TradingClosedPosition(
+            scope = "review", positionSide = "BOTH", closingTradeId = 3, side = "LONG", firstTradeId = 1,
+            firstTradeAt = 1000, openingKnown = true, closedAt = 1500, openingQuantity = null,
+            closingQuantity = null, realizedPnl = "0", trendAtOpen = null, symbol = TradingContract.HYPE.symbol,
+        )
+        val inUsdt = mutableStateOf(false)
+        withTradingContent(content = {
+            Column(Modifier.fillMaxSize()) {
+                TradingChart(
+                    contract = TradingContract.HYPE, interval = TradingInterval.M15, bars = emptyList(),
+                    tool = null, fills = fills, onFill = {}, onLine = { _, _ -> },
+                    onOlder = { _, _, _ -> TradingHistory(emptyList(), false) },
+                    modifier = Modifier.weight(1f),
+                    fillQuantityLabels = orders.associate { it.first.tradeId to it.quantityLabel(inUsdt.value) },
+                )
+                for (order in orders) TradingReviewOrderRow(
+                    TradingContract.HYPE, position, order, inUsdt.value, selected = false, onClick = {},
+                )
+            }
+        }) { activity, nodes ->
+            val webView = checkNotNull(activity.window.decorView.chartWebView())
+            val bridge = shadowOf(webView).getJavascriptInterface("TradingHost")
+            val dispatch = bridge.javaClass.getMethod("event", String::class.java).apply { isAccessible = true }
+            fun payload(): JSONObject {
+                val script = shadowOf(webView).lastEvaluatedJavascript
+                return JSONObject(script.removePrefix("window.tradeChart.update(").removeSuffix(")"))
+            }
+            dispatch.invoke(bridge, """{"type":"ready"}""")
+            shadowOf(Looper.getMainLooper()).idle()
+
+            val quantities = payload().getJSONObject("fillQuantityLabels")
+            assertEquals(2, quantities.length())
+            assertEquals("+20", quantities.getString("1"))
+            assertEquals("-20", quantities.getString("3"))
+            assertEquals(3, payload().getJSONArray("fills").length())
+            for (label in listOf("+20 HYPE", "-20 HYPE", "64.347", "开仓依据", "开仓", "平仓")) nodes.text(label)
+
+            inUsdt.value = true
+            val host = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ComposeView
+            val usdtNodes = settledTradingNodes(host)
+            usdtNodes.text("+1286.94 U")
+            usdtNodes.text("-1305.00 U")
+            val updated = payload()
+            assertEquals(setOf("fillQuantityLabels"), updated.keys().asSequence().toSet())
+            val amounts = updated.getJSONObject("fillQuantityLabels")
+            assertEquals("+1286.94 U", amounts.getString("1"))
+            assertEquals("-1305.00 U", amounts.getString("3"))
+        }
+    }
+
+    @Test
+    fun chartPageScrollMessagesMoveTheTradingListInBothDirections() = withScrollTestClock {
+        val page = LazyListState()
+        withTradingContent(content = {
+            LazyColumn(state = page) {
+                item {
+                    TradingChart(
+                        contract = TradingContract.BTC, interval = TradingInterval.M15, bars = emptyList(),
+                        tool = null, fills = emptyList(), onFill = {}, onLine = { _, _ -> },
+                        onOlder = { _, _, _ -> TradingHistory(emptyList(), false) },
+                        modifier = Modifier.fillMaxSize().height(260.dp), scrollPageVertically = true,
+                        showCrosshairPriceChange = true,
+                    )
+                }
+                item { Spacer(Modifier.height(1000.dp)) }
+            }
+        }) { activity, _ ->
+            val webView = checkNotNull(activity.window.decorView.chartWebView())
+            val bridge = shadowOf(webView).getJavascriptInterface("TradingHost")
+            val dispatch = bridge.javaClass.getMethod("event", String::class.java).apply { isAccessible = true }
+            val looper = shadowOf(Looper.getMainLooper())
+            fun send(message: String) {
+                dispatch.invoke(bridge, message)
+                looper.idleFor(Duration.ofMillis(32))
+            }
+
+            send("""{"type":"ready"}""")
+            val script = shadowOf(webView).lastEvaluatedJavascript
+            assertTrue(script.contains("\"scrollPageVertically\":true"))
+            assertTrue(script.contains("\"customCrosshair\":true"))
+            send("""{"type":"pageScroll","revision":1,"delta":-64}""")
+            assertEquals(64, page.firstVisibleItemScrollOffset)
+            send("""{"type":"pageScroll","revision":1,"delta":24}""")
+            assertEquals(40, page.firstVisibleItemScrollOffset)
         }
     }
 
@@ -631,7 +1215,7 @@ class TradingHeaderTouchTest {
     fun unreadNewsMarksTheUpperLeftOfThePreview() {
         withTradingContent(content = {
             Box(Modifier.size(160.dp, 100.dp)) {
-                TradingNewsPreview(emptyList(), TradingPushStatus.CONNECTED, hasUnread = true)
+                TradingNewsPreview(emptyList(), hasUnread = true)
             }
         }) { activity, nodes ->
             val preview = nodes.single {
@@ -753,11 +1337,26 @@ class TradingHeaderTouchTest {
                 TradingNewsDrawerContent(listOf(alert, article), onOpenContract = { contracts += it }, onClose = {})
             }
         }) { activity, nodes ->
+            assertEquals(Color(0xFF72E3A2), nodes.text(alert.title).textColor())
+            assertEquals(Color(0xFFFFC45C), nodes.text(article.title).textColor())
             tap(activity.window.decorView, nodes.text(alert.title).boundsInWindow.center)
             tap(activity.window.decorView, nodes.text(article.title).boundsInWindow.center)
             assertEquals(listOf("TQQQUSDT"), contracts)
             assertEquals(listOf(article.url), links)
         }
+    }
+
+    @OptIn(InternalComposeUiApi::class)
+    private fun withScrollTestClock(block: () -> Unit) = WindowRecomposerPolicy.withFactory({ view ->
+        view.createLifecycleAwareWindowRecomposer(
+            Handler(Looper.getMainLooper()).asCoroutineDispatcher() + AndroidUiFrameClock(Choreographer.getInstance()),
+        )
+    }, block)
+
+    private fun View.chartWebView(): WebView? = when (this) {
+        is WebView -> this
+        is ViewGroup -> children.firstNotNullOfOrNull { it.chartWebView() }
+        else -> null
     }
 
     private fun withTradingContent(
@@ -773,22 +1372,32 @@ class TradingHeaderTouchTest {
             }
             activity.setContentView(host)
             controller.visible()
-            repeat(24) {
-                Snapshot.sendApplyNotifications()
-                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16))
-                host.getChildAt(0)?.let { it.javaClass.getMethod("measureAndLayoutForTest").invoke(it) }
-            }
-            val view = checkNotNull(host.getChildAt(0))
-            val owner = view.javaClass.getMethod("getSemanticsOwner").invoke(view) as SemanticsOwner
-            verify(activity, descendants(owner.unmergedRootSemanticsNode).toList())
+            verify(activity, settledTradingNodes(host))
         } finally {
             controller.pause().stop().destroy()
             ShadowChoreographer.setPaused(false)
         }
     }
 
+    private fun settledTradingNodes(host: ViewGroup): List<SemanticsNode> {
+        repeat(24) {
+            Snapshot.sendApplyNotifications()
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16))
+            host.getChildAt(0)?.let { it.javaClass.getMethod("measureAndLayoutForTest").invoke(it) }
+        }
+        val view = checkNotNull(host.getChildAt(0))
+        val owner = view.javaClass.getMethod("getSemanticsOwner").invoke(view) as SemanticsOwner
+        return descendants(owner.unmergedRootSemanticsNode).toList()
+    }
+
     private fun List<SemanticsNode>.text(value: String) = first { node ->
         node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == value } == true
+    }
+
+    private fun SemanticsNode.textColor(): Color {
+        val layouts = mutableListOf<TextLayoutResult>()
+        assertTrue(config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(layouts) == true)
+        return layouts.single().layoutInput.style.color
     }
 
     private fun List<SemanticsNode>.described(label: String) = first {

@@ -18,6 +18,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -53,6 +54,7 @@ import com.txl.mebot.ui.trading.TradingBackground
 import com.txl.mebot.ui.trading.TradingRoute
 import com.txl.mebot.ui.subscriptions.SubscriptionsViewModel
 import java.time.LocalDate
+import kotlinx.coroutines.channels.Channel
 
 private val SettingsSubpages = setOf(
     BotDestination.Appearance,
@@ -90,6 +92,7 @@ fun MebotApp(
     var destination by rememberSaveable { mutableStateOf(BotDestination.Home) }
     var settingsParent by rememberSaveable { mutableStateOf(BotDestination.Home) }
     var closeDrawerRequest by rememberSaveable { mutableStateOf(0L) }
+    val tradingBackEvents = remember(destination) { Channel<Unit>(Channel.BUFFERED) }
     val pageStateHolder = rememberSaveableStateHolder()
     SideEffect { onTradingSystemBarsChanged(destination == BotDestination.Trading) }
     val schedulePalette = scheduleColors()
@@ -119,6 +122,10 @@ fun MebotApp(
     }
 
     BackHandler(enabled = destination != BotDestination.Home) {
+        if (destination == BotDestination.Trading) {
+            tradingBackEvents.trySend(Unit)
+            return@BackHandler
+        }
         destination = when (destination) {
             in SettingsSubpages -> BotDestination.Settings
             BotDestination.Settings -> settingsParent
@@ -216,7 +223,10 @@ fun MebotApp(
                             onOpenDrawer = openDrawer,
                             onReturnHome = { destination = BotDestination.Home },
                         )
-                        BotDestination.Trading -> TradingRoute(onReturnHome = { destination = BotDestination.Home })
+                        BotDestination.Trading -> TradingRoute(
+                            backEvents = tradingBackEvents,
+                            onReturnHome = { destination = BotDestination.Home },
+                        )
                         BotDestination.Archive -> ArchiveRoute(
                             pendingSearch = archiveQuery, onSearchConsumed = { archiveQuery = null },
                             onOpenDrawer = openDrawer,

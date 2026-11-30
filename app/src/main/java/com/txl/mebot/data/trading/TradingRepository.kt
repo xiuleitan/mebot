@@ -232,7 +232,7 @@ internal class TradingRepository(
 
     fun positionPlans(contract: TradingContract): Flow<Map<TradingPositionKey, TradingPositionPlan>> =
         dao.observePositionPlans(contract.symbol).map { plans ->
-            plans.associate { TradingPositionKey(it.scope, it.positionKey, it.symbol) to TradingPositionPlan(it.stopLoss, it.takeProfit) }
+            plans.associate { TradingPositionKey(it.scope, it.positionKey, it.symbol) to it.toPlan() }
         }.distinctUntilChanged()
 
     val trend: Flow<TradingTrend?> = dao.observeTrend(SHARED_TREND_SYMBOL)
@@ -295,7 +295,60 @@ internal class TradingRepository(
         val target = takeProfit.takeIf { it.isNotBlank() }?.let {
             requireNotNull(parsePositionPlanPrice(it)).stripTrailingZeros().toPlainString()
         }
-        dao.savePositionPlan(TradingPositionPlanEntity(key.scope, key.symbol, key.positionKey, stop, target))
+        database.withTransaction {
+            dao.savePositionPlan(positionPlanForWrite(key).copy(stopLoss = stop, takeProfit = target))
+        }
+    }
+
+    suspend fun savePositionReasons(
+        key: TradingPositionKey,
+        reasons: TradingPositionReasons,
+        verifiedPosition: LongRange? = null,
+    ) {
+        val opening = reasons.opening?.trim()
+        val closing = reasons.closing?.trim()
+        require((opening?.length ?: 0) <= POSITION_REASON_LIMIT && (closing?.length ?: 0) <= POSITION_REASON_LIMIT)
+        database.withTransaction {
+            check(dao.connection()?.let { it.scope == key.scope && it.ciphertext != null } == true)
+            val plan = positionPlanForWrite(key)
+            val snapshots = verifiedPosition?.let { reasonSnapshots(key, it) }.orEmpty()
+            val saved = snapshots.reasonsWithFallback(plan.toPlan().reasons)
+            dao.savePositionPlan(plan.copy(openingReason = opening ?: saved.opening, closingReason = closing ?: saved.closing))
+            clearSnapshotReasons(key, snapshots)
+        }
+    }
+
+    suspend fun saveClosedPositionReason(position: TradingClosedPosition, reason: String) {
+        val closing = reason.trim()
+        require(closing.length <= POSITION_REASON_LIMIT)
+        database.withTransaction {
+            check(dao.closedPositionExists(position.scope, position.symbol, position.positionSide, position.closingTradeId))
+            val plan = positionPlanForWrite(position.closingPlanKey())
+            dao.savePositionPlan(plan.copy(closingReason = closing))
+        }
+    }
+
+    private suspend fun positionPlanForWrite(key: TradingPositionKey): TradingPositionPlanEntity =
+        dao.positionPlan(key.scope, key.symbol, key.positionKey)
+            ?: key.emptyPlan()
+
+    private suspend fun reasonSnapshots(key: TradingPositionKey, within: LongRange): List<TradingPositionPlanEntity> {
+        // A snapshot key records the position update time before its opening fill is known.
+        val prefix = key.positionKey.substringBefore(":fill:") + ":snapshot:"
+        return dao.positionReasonSnapshots(key.scope, key.symbol, prefix).asSequence()
+            .mapNotNull { plan ->
+                val time = plan.positionKey.removePrefix(prefix).substringBefore(':').toLongOrNull()
+                time?.takeIf { it in within }?.let { it to plan }
+            }
+            .sortedByDescending { it.first }
+            .map { it.second }
+            .toList()
+    }
+
+    private suspend fun clearSnapshotReasons(key: TradingPositionKey, snapshots: List<TradingPositionPlanEntity>) {
+        for (keys in snapshots.map { it.positionKey }.chunked(500)) {
+            dao.clearSnapshotReasons(key.scope, key.symbol, keys)
+        }
     }
 
     suspend fun connected(): Boolean = dao.connection()?.ciphertext != null
@@ -380,6 +433,21 @@ internal class TradingRepository(
     suspend fun recent(contract: TradingContract, interval: TradingInterval): List<TradingCandle> =
         api.candles(contract, interval).also { cacheCandles(it) }
 
+    suspend fun intervalCandles(
+        contract: TradingContract, interval: TradingInterval,
+    ): Pair<List<TradingCandle>, TradingProblem?> = try {
+        val bars = recent(contract, interval)
+        if (bars.isEmpty()) throw TradingException(TradingProblem.RESPONSE)
+        bars to null
+    } catch (error: Exception) {
+        val problem = error.tradingProblem()
+        try {
+            cachedCandles(contract, interval) to problem
+        } catch (cacheError: Exception) {
+            emptyList<TradingCandle>() to cacheError.tradingProblem()
+        }
+    }
+
     suspend fun earlier(contract: TradingContract, interval: TradingInterval, before: Long): TradingHistory = try {
         val bars = api.candles(contract, interval, before)
         cacheCandles(bars)
@@ -390,14 +458,72 @@ internal class TradingRepository(
         TradingHistory(bars, bars.size >= CANDLE_PAGE)
     }
 
-    suspend fun candlesForReview(contract: TradingContract, interval: TradingInterval, at: Long): List<TradingCandle> {
-        val before = minOf(interval.shiftCandles(at, CANDLE_PAGE / 4), System.currentTimeMillis() + 1)
-        val cached = cachedCandles(contract, interval, before)
-        if (cached.coversCandle(interval, at)) return cached
-        val bars = api.candles(contract, interval, before)
-        if (!bars.coversCandle(interval, at)) throw TradingException(TradingProblem.RESPONSE)
-        cacheCandles(bars)
-        return bars
+    suspend fun reviewSnapshot(contract: TradingContract, interval: TradingInterval, at: Long): TradingReviewSnapshot {
+        val before = at + 1
+        return try {
+            val bars = api.candles(contract, interval, before)
+            if (bars.isEmpty()) throw TradingException(TradingProblem.RESPONSE)
+            // Keep the still-open candle in this review only. The live chart may cache its final value later.
+            cacheCandles(bars.filter { interval.shiftCandles(it.time, 1) <= at })
+            TradingReviewSnapshot(at, bars)
+        } catch (error: TradingException) {
+            val cached = cachedCandles(contract, interval, before)
+            val bars = cached.lastOrNull()?.let { cached.contiguousAround(interval, it.time) }.orEmpty()
+            TradingReviewSnapshot(at, bars, error.problem)
+        }
+    }
+
+    suspend fun candlesForReview(
+        contract: TradingContract,
+        interval: TradingInterval,
+        focus: Long,
+        snapshot: TradingReviewSnapshot,
+    ): List<TradingCandle> {
+        val latest = snapshot.bars
+        if (latest.coversCandle(interval, focus)) return latest
+
+        val latestStart = latest.firstOrNull()?.time?.takeIf { it > focus }
+        val before = minOf(interval.shiftCandles(focus, CANDLE_PAGE / 4), snapshot.at + 1, latestStart ?: Long.MAX_VALUE)
+        val cached = cachedCandles(contract, interval, before).contiguousAround(interval, focus)
+        val bars = if (cached.lastOrNull()?.let { interval.shiftCandles(it.time, 1) >= before } == true) {
+            cached
+        } else try {
+            val loaded = api.candles(contract, interval, before)
+            if (!loaded.coversCandle(interval, focus)) throw TradingException(TradingProblem.RESPONSE)
+            cacheCandles(loaded.filter { interval.shiftCandles(it.time, 1) <= snapshot.at })
+            loaded
+        } catch (error: TradingException) {
+            cached.ifEmpty { throw error }
+        }
+        return if (latestStart != null && interval.shiftCandles(bars.last().time, 1) == latestStart) bars + latest else bars
+    }
+
+    suspend fun laterReviewCandles(
+        contract: TradingContract,
+        interval: TradingInterval,
+        after: Long,
+        snapshot: TradingReviewSnapshot,
+    ): TradingHistory {
+        if (!snapshot.hasNewerThan(after)) return TradingHistory(emptyList())
+
+        val startOfSnapshot = snapshot.bars.first().time
+        var from = interval.shiftCandles(after, 1)
+        while (from < startOfSnapshot) {
+            val before = minOf(interval.shiftCandles(from, CANDLE_PAGE), startOfSnapshot)
+            val cached = cachedCandles(contract, interval, before).contiguousAround(interval, from)
+            val bars = if (cached.firstOrNull()?.time == from &&
+                interval.shiftCandles(cached.last().time, 1) == before
+            ) {
+                cached
+            } else {
+                api.candles(contract, interval, before, from = from).also { cacheCandles(it) }
+            }
+            if (before == startOfSnapshot) return TradingHistory(bars + snapshot.bars)
+            if (bars.isNotEmpty()) return TradingHistory(bars, hasLater = true)
+            // A range without trades still advances the request toward the captured latest page.
+            from = before
+        }
+        return TradingHistory(snapshot.bars.filter { it.time > after })
     }
 
     private suspend fun cacheCandles(bars: List<TradingCandle>) {
@@ -412,16 +538,23 @@ internal class TradingRepository(
         val fills = position.reviewFills(
             dao.positionFills(position.scope, position.symbol, position.positionSide, position.firstTradeAt, position.closedAt),
         )
-        val plan = if (position.openingKnown) {
-            dao.positionPlan(position.scope, position.symbol, "${position.positionSide}:${position.side}:fill:${position.firstTradeId}")
-                ?.let { TradingPositionPlan(it.stopLoss, it.takeProfit) }
+        val key = if (position.openingKnown) {
+            openingPlanKey(
+                position.scope, position.symbol, position.positionSide, position.side,
+                position.firstTradeId,
+            )
         } else null
-        TradingPositionReview(fills, plan)
+        val plan = key?.let { dao.positionPlan(it.scope, it.symbol, it.positionKey)?.toPlan() }
+        val snapshots = key?.let { reasonSnapshots(it, position.firstTradeAt until position.closedAt) }.orEmpty()
+        val savedReasons = snapshots.reasonsWithFallback(plan?.reasons)
+        val closingKey = position.closingPlanKey()
+        val closing = dao.positionPlan(closingKey.scope, closingKey.symbol, closingKey.positionKey)?.closingReason
+        TradingPositionReview(fills, plan, position.reviewReasons(fills, savedReasons.copy(closing = closing ?: savedReasons.closing)))
     }
 
     fun market(contract: TradingContract, interval: TradingInterval): Flow<MarketUpdate> = api.market(contract, interval)
 
-    suspend fun quote(contract: TradingContract): MarketQuote = api.quote(contract)
+    fun watchlistQuotes(symbols: Set<String>): Flow<Map<String, MarketQuote>> = api.watchlistQuotes(symbols)
 
     suspend fun rememberClose(tick: MarketTick) {
         if (tick.closed) cacheCandles(listOf(tick.candle))
@@ -563,15 +696,19 @@ internal class TradingRepository(
             } else null
             val side = "${position.positionSide}:${position.side}"
             val snapshot = TradingPositionKey(scope, "$side:snapshot:${position.updatedAt}:${position.entryPrice}:${position.quantity}", symbol)
-            val key = opening?.let { TradingPositionKey(scope, "$side:fill:${it.tradeId}", symbol) } ?: snapshot
-            if (key != snapshot) {
-                // Keep a plan entered before this same position snapshot had enough synced fills.
+            val key = opening?.let { openingPlanKey(scope, symbol, position.positionSide, position.side, it.tradeId) } ?: snapshot
+            if (opening != null) {
                 database.withTransaction {
-                    if (dao.positionPlan(scope, symbol, key.positionKey) == null) {
-                        dao.positionPlan(scope, symbol, snapshot.positionKey)?.let {
-                            dao.savePositionPlan(it.copy(positionKey = key.positionKey))
-                        }
+                    val saved = dao.positionPlan(scope, symbol, key.positionKey)
+                    val plan = saved ?: dao.positionPlan(scope, symbol, snapshot.positionKey)?.copy(positionKey = key.positionKey)
+                    val snapshots = reasonSnapshots(key, opening.time..position.updatedAt)
+                    val updated = if (snapshots.isEmpty()) plan else {
+                        val reasons = snapshots.reasonsWithFallback(plan?.toPlan()?.reasons)
+                        (plan ?: key.emptyPlan()).copy(openingReason = reasons.opening, closingReason = reasons.closing)
                     }
+                    if (updated != null && updated != saved) dao.savePositionPlan(updated)
+                    // Only a new edit to a provisional snapshot can supersede the linked reasons.
+                    clearSnapshotReasons(key, snapshots)
                 }
             }
             val openingTrend = opening?.let { dao.trendAt(symbol, it.time) }
@@ -635,6 +772,34 @@ internal class TradingRepository(
         }
         check(dao.moveLine(id, contract.symbol, tool.overlay, endpoint, time, price) == 1)
     }
+}
+
+private fun openingPlanKey(scope: String, symbol: String, positionSide: String, side: String, tradeId: Long): TradingPositionKey =
+    TradingPositionKey(scope, "$positionSide:$side:fill:$tradeId", symbol)
+
+private fun TradingClosedPosition.closingPlanKey(): TradingPositionKey =
+    TradingPositionKey(scope, "$positionSide:close:$closingTradeId", symbol)
+
+private fun TradingPositionPlanEntity.toPlan(): TradingPositionPlan =
+    TradingPositionPlan(stopLoss, takeProfit, TradingPositionReasons(openingReason, closingReason))
+
+private fun List<TradingPositionPlanEntity>.reasonsWithFallback(saved: TradingPositionReasons?): TradingPositionReasons =
+    TradingPositionReasons(
+        opening = firstNotNullOfOrNull { it.openingReason } ?: saved?.opening,
+        closing = firstNotNullOfOrNull { it.closingReason } ?: saved?.closing,
+    )
+
+private fun TradingPositionKey.emptyPlan(): TradingPositionPlanEntity =
+    TradingPositionPlanEntity(scope, symbol, positionKey, stopLoss = null, takeProfit = null)
+
+private fun List<TradingCandle>.contiguousAround(interval: TradingInterval, time: Long): List<TradingCandle> {
+    val center = indexOfLast { it.time <= time }
+    if (center < 0 || interval.shiftCandles(this[center].time, 1) <= time) return emptyList()
+    var start = center
+    var end = center
+    while (start > 0 && interval.shiftCandles(this[start - 1].time, 1) == this[start].time) start--
+    while (end < lastIndex && interval.shiftCandles(this[end].time, 1) == this[end + 1].time) end++
+    return subList(start, end + 1)
 }
 
 internal fun Exception.tradingProblem(): TradingProblem = when (this) {

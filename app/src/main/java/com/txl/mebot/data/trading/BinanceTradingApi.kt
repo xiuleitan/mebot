@@ -5,16 +5,28 @@ import com.txl.mebot.data.local.TradingCandle
 import com.txl.mebot.data.local.TradingFill
 import java.io.IOException
 import java.math.BigDecimal
+import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -39,12 +51,15 @@ internal class BinanceTradingApi(
         .callTimeout(12, TimeUnit.SECONDS)
         .pingInterval(25, TimeUnit.SECONDS)
         .build(),
+    private val sockets: WebSocket.Factory = client,
 ) {
     private val futures = "https://fapi.binance.com".toHttpUrl()
     private val wallet = "https://api.binance.com".toHttpUrl()
     private val catalogLock = Mutex()
     private var contracts = emptyMap<String, TradingContract>()
     private var catalogExpiresAt = 0L
+    private val tickerSnapshotLock = Mutex()
+    private var nextTickerSnapshotAt = 0L
 
     suspend fun findContract(symbol: String): TradingContract? = catalogLock.withLock {
         if (SystemClock.elapsedRealtime() >= catalogExpiresAt) {
@@ -63,9 +78,15 @@ internal class BinanceTradingApi(
         contracts[symbol]
     }
 
-    suspend fun candles(contract: TradingContract, interval: TradingInterval, before: Long? = null): List<TradingCandle> {
+    suspend fun candles(
+        contract: TradingContract,
+        interval: TradingInterval,
+        before: Long? = null,
+        from: Long? = null,
+    ): List<TradingCandle> {
         val params = mutableMapOf("symbol" to contract.symbol, "interval" to interval.apiValue, "limit" to CANDLE_PAGE.toString())
         before?.let { params["endTime"] = (it - 1).toString() }
+        from?.let { params["startTime"] = it.toString() }
         return decode {
             val items = JSONArray(get(url(futures, "fapi/v1/klines", params)))
             List(items.length()) { index ->
@@ -74,35 +95,156 @@ internal class BinanceTradingApi(
                     contract, interval, row.getLong(0), row.getDouble(1), row.getDouble(2),
                     row.getDouble(3), row.getDouble(4), row.getDouble(5),
                 )
-            }.distinctBy { it.time }.sortedBy { it.time }
+            }.filter { it.time >= (from ?: Long.MIN_VALUE) && it.time < (before ?: Long.MAX_VALUE) }
+                .distinctBy { it.time }.sortedBy { it.time }
         }
     }
 
-    suspend fun quote(contract: TradingContract): MarketQuote = decode {
-        val ticker = JSONObject(get(url(futures, "fapi/v1/ticker/24hr", mapOf("symbol" to contract.symbol))))
-        require(ticker.getString("symbol") == contract.symbol)
-        marketQuote(ticker.getDouble("lastPrice"), ticker.getDouble("priceChangePercent"))
+    fun market(contract: TradingContract, interval: TradingInterval): Flow<MarketUpdate> = callbackFlow {
+        val stream = "$MarketStreamUrl?streams=" +
+            "${contract.candleStream(interval)}/${contract.tickerStream}/${contract.markPriceStream}"
+        val socket = marketSocket(stream,
+            onMessage = { message -> parseMarketUpdate(message, interval, contract)?.let { trySend(it) } },
+            onDisconnected = { close(it) },
+        )
+        awaitClose { socket.cancel() }
     }
 
-    fun market(contract: TradingContract, interval: TradingInterval): Flow<MarketUpdate> = callbackFlow {
-        val stream = "wss://fstream.binance.com/market/stream?streams=" +
-            "${contract.candleStream(interval)}/${contract.tickerStream}/${contract.markPriceStream}"
-        val socket = client.newWebSocket(Request.Builder().url(stream).build(), object : WebSocketListener() {
+    fun watchlistQuotes(symbols: Set<String>): Flow<Map<String, MarketQuote>> = channelFlow {
+        if (symbols.isEmpty()) return@channelFlow
+        val quotes = MutableStateFlow<Map<String, TimedMarketQuote>>(emptyMap())
+        val lastTickerAt = AtomicLong(-TickerSnapshotIntervalMillis)
+        val streams = symbols.associateBy { tickerStream(it.lowercase(Locale.ROOT)) }
+        val subscription = JSONObject().put("method", "SUBSCRIBE")
+            .put("params", JSONArray(streams.keys.toList())).put("id", 1).toString()
+
+        launch {
+            var loadedSnapshot = false
+            while (isActive) {
+                if (!loadedSnapshot || SystemClock.elapsedRealtime() >= lastTickerAt.get() + TickerSnapshotIntervalMillis) {
+                    val snapshot = watchlistSnapshot(symbols)
+                    if (snapshot != null) {
+                        loadedSnapshot = true
+                        quotes.update { current ->
+                            // A slower REST response must not replace a newer ticker already received.
+                            current + snapshot.filter { (symbol, ticker) ->
+                                ticker.closedAt > (current[symbol]?.closedAt ?: Long.MIN_VALUE)
+                            }
+                        }
+                    }
+                }
+                delay(TickerSnapshotIntervalMillis)
+            }
+        }
+        launch {
+            var retryMillis = 2_000L
+            while (isActive) {
+                val previousTickerAt = lastTickerAt.get()
+                val problem = try {
+                    receiveWatchlistQuotes(streams, subscription) { symbol, ticker ->
+                        lastTickerAt.set(SystemClock.elapsedRealtime())
+                        quotes.update { current ->
+                            if (ticker.closedAt >= (current[symbol]?.closedAt ?: Long.MIN_VALUE)) {
+                                current + (symbol to ticker)
+                            } else current
+                        }
+                    }
+                    TradingProblem.NETWORK
+                } catch (error: TradingException) {
+                    error.problem
+                }
+                if (lastTickerAt.get() > previousTickerAt) retryMillis = 2_000L
+                delay(if (problem == TradingProblem.RATE_LIMIT) TickerRateLimitMillis else retryMillis)
+                retryMillis = (retryMillis * 2).coerceAtMost(30_000L)
+            }
+        }
+        quotes.map { tickers -> tickers.mapValues { it.value.quote } }.distinctUntilChanged().collect { send(it) }
+    }.conflate()
+
+    private suspend fun watchlistSnapshot(symbols: Set<String>): Map<String, TimedMarketQuote>? = tickerSnapshotLock.withLock {
+        val now = SystemClock.elapsedRealtime()
+        if (now < nextTickerSnapshotAt) return@withLock null
+        nextTickerSnapshotAt = now + TickerSnapshotIntervalMillis
+        try {
+            decode {
+                val rows = JSONArray(get(url(futures, "fapi/v1/ticker/24hr")))
+                buildMap {
+                    for (index in 0 until rows.length()) {
+                        val row = rows.optJSONObject(index) ?: continue
+                        val symbol = row.optString("symbol")
+                        if (symbol !in symbols) continue
+                        val ticker = runCatching {
+                            TimedMarketQuote(
+                                marketQuote(row.getDouble("lastPrice"), row.getDouble("priceChangePercent")),
+                                row.getLong("closeTime"),
+                            )
+                        }.getOrNull() ?: continue
+                        put(symbol, ticker)
+                    }
+                }
+            }
+        } catch (error: TradingException) {
+            if (error.problem == TradingProblem.RATE_LIMIT) {
+                nextTickerSnapshotAt = SystemClock.elapsedRealtime() + TickerRateLimitMillis
+            }
+            null
+        }
+    }
+
+    private suspend fun receiveWatchlistQuotes(
+        streams: Map<String, String>, subscription: String, onTicker: (String, TimedMarketQuote) -> Unit,
+    ) {
+        val disconnected = CompletableDeferred<Unit>()
+        val socket = marketSocket(MarketStreamUrl, subscription, onMessage = messages@{ message ->
+            val envelope = runCatching { JSONObject(message) }.getOrNull() ?: return@messages
+            if (envelope.has("code")) {
+                disconnected.completeExceptionally(TradingException(TradingProblem.RESPONSE))
+                return@messages
+            }
+            val symbol = streams[envelope.optString("stream")] ?: return@messages
+            val ticker = runCatching {
+                val data = envelope.getJSONObject("data")
+                TimedMarketQuote(parseTickerQuote(data, symbol), data.getLong("C"))
+            }.getOrNull() ?: return@messages
+            onTicker(symbol, ticker)
+        }, onDisconnected = { error ->
+            if (error == null) disconnected.complete(Unit) else disconnected.completeExceptionally(error)
+        })
+        try {
+            disconnected.await()
+        } finally {
+            socket.cancel()
+        }
+    }
+
+    private fun marketSocket(
+        address: String,
+        subscription: String? = null,
+        onMessage: (String) -> Unit,
+        onDisconnected: (TradingException?) -> Unit,
+    ): WebSocket = sockets.newWebSocket(
+        Request.Builder().url(address).build(),
+        object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (subscription != null && !webSocket.send(subscription)) {
+                    onDisconnected(TradingException(TradingProblem.NETWORK))
+                }
+            }
+
             override fun onMessage(webSocket: WebSocket, text: String) {
-                parseMarketUpdate(text, interval, contract)?.let { trySend(it) }
+                onMessage(text)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 webSocket.close(code, null)
-                close()
+                onDisconnected(null)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                close(TradingException(problemFor(response?.code ?: 0, null)))
+                onDisconnected(TradingException(problemFor(response?.code ?: 0, null)))
             }
-        })
-        awaitClose { socket.cancel() }
-    }
+        },
+    )
 
     suspend fun serverTime(): Long = decode { JSONObject(get(url(futures, "fapi/v1/time"))).getLong("serverTime") }
 
@@ -278,6 +420,9 @@ internal class BinanceTradingApi(
     }
 
     private companion object {
+        const val MarketStreamUrl = "wss://fstream.binance.com/market/stream"
+        const val TickerSnapshotIntervalMillis = 20_000L
+        const val TickerRateLimitMillis = 60_000L
         const val ResponseLimit = 2_000_000L
         const val TransferPageSize = 1_000
         val FillSides = setOf("BUY", "SELL")
@@ -289,6 +434,8 @@ internal class BinanceTradingApi(
         )
     }
 }
+
+private data class TimedMarketQuote(val quote: MarketQuote, val closedAt: Long)
 
 private val PerpetualContractTypes = setOf("PERPETUAL", "TRADIFI_PERPETUAL")
 
@@ -313,7 +460,8 @@ private fun parseListedContract(row: JSONObject): TradingContract? {
     return TradingContract(symbol, asset, decimals)
 }
 
-private val TradingContract.tickerStream get() = "$streamSymbol@ticker"
+private fun tickerStream(streamSymbol: String): String = "$streamSymbol@ticker"
+private val TradingContract.tickerStream get() = tickerStream(streamSymbol)
 private val TradingContract.markPriceStream get() = "$streamSymbol@markPrice@1s"
 private fun TradingContract.candleStream(interval: TradingInterval): String = "$streamSymbol@kline_${interval.apiValue}"
 
@@ -336,10 +484,7 @@ internal fun parseMarketUpdate(
                 candle.getBoolean("x"),
             )
         }
-        contract.tickerStream -> {
-            require(data.getString("s") == contract.symbol && data.getString("e") == "24hrTicker")
-            marketQuote(data.getDouble("c"), data.getDouble("P"))
-        }
+        contract.tickerStream -> parseTickerQuote(data, contract.symbol)
         contract.markPriceStream -> {
             require(data.getString("s") == contract.symbol && data.getString("e") == "markPriceUpdate")
             val markPrice = data.getString("p").toBigDecimal()
@@ -349,6 +494,11 @@ internal fun parseMarketUpdate(
         else -> null
     }
 }.getOrNull()
+
+private fun parseTickerQuote(data: JSONObject, symbol: String): MarketQuote {
+    require(data.getString("s") == symbol && data.getString("e") == "24hrTicker")
+    return marketQuote(data.getDouble("c"), data.getDouble("P"))
+}
 
 private fun url(origin: HttpUrl, path: String, params: Map<String, String> = emptyMap()): HttpUrl =
     origin.newBuilder().addPathSegments(path).apply {

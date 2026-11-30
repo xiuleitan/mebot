@@ -8,6 +8,8 @@ import java.net.URI
 import kotlinx.coroutines.*
 import org.json.JSONObject
 
+internal const val HomeDecisionModelId = "decision-model"
+
 class HomeRoutingSettings(private val database: MebotDatabase, private val defaultEndpoint: String = "") {
     fun observe() = database.homeRouting().observeSettings()
     suspend fun read(): HomeRoutingSettingsEntity = database.withTransaction {
@@ -64,7 +66,7 @@ class BailianHomeTextRouter(private val routing: HomeRoutingSettings, private va
     }
     internal fun request(text: String): JSONObject {
         val criteria = JSONObject(); HomeBot.entries.forEach { criteria.put(it.id, it.criteria) }
-        return JSONObject().put("model", "decision-model-preview").put("state", text)
+        return JSONObject().put("model", HomeDecisionModelId).put("state", text)
             .put("questions", JSONObject().put("bot", JSONObject().put("type", "choice")
                 .put("instructions", "Choose exactly one bot for the user's intent. Specialized menstrual recording, subscription management and document archiving go to their respective bots. For ordinary actions, classify by WHEN the action is to be done: an explicit execution time means schedule; no execution time means flashnote. A request to remember, check or organize something does not imply a time. 明天记得去买菜 and 今晚整理房间 are schedule; 记得整理房间 and 想做一个工具 are flashnote. 今天想到一个新点子 describes when an idea occurred, not an execution time. 明天带银行卡去银行 is a scheduled action, not archiving. Select the most likely of the five options.")
                 .put("criteria", criteria)))

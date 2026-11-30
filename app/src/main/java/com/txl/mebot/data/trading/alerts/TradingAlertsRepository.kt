@@ -23,10 +23,12 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -62,6 +64,20 @@ internal class TradingAlertsRepository(
     suspend fun registerNewsDevice(): Boolean {
         val connection = dao.connection() ?: return true
         return api(connection).registerNews(connection.deviceId, deviceToken(), packageName)
+    }
+
+    suspend fun refreshPushRegistration(deviceId: String): Boolean = operations.withLock {
+        val connection = dao.connection()?.takeIf { it.deviceId == deviceId } ?: return@withLock false
+        val api = api(connection)
+        val token = deviceToken()
+        coroutineScope {
+            launch {
+                try { api.register(deviceId, token, packageName) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { /* Price alerts and the news probe use separate registrations. */ }
+            }
+            api.registerNews(deviceId, token, packageName)
+        }
     }
 
     suspend fun verifyPush(deviceId: String): Boolean {

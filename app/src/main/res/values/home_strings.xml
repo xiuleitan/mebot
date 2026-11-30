@@ -16,6 +16,9 @@
     <string name="home_search_preview">搜索功能将在后续接入，搜索内容已保留</string>
     <string name="home_send_preview">首页发送功能将在后续接入，文字和附件已保留</string>
     <string name="home_input_label">首页需求输入</string>
+    <string name="home_decide_bot_short">bot?</string>
+    <string name="home_decide_bot">判断发送给哪个 Bot</string>
+    <string name="home_deciding_bot">正在判断 Bot</string>
     <string name="home_preview_body">这是用于确认首页排版和详情交互的示例卡片，后续会接入对应 Bot 的真实内容。</string>
     <string name="home_preview_completed">已完成 · 示例任务</string>
     <string name="home_preview_pending">待处理 · 示例内容</string>

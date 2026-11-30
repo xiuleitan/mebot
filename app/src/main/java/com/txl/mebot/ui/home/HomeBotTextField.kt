@@ -62,7 +62,7 @@ internal fun homeMentionExternalValue(before: TextFieldValue, text: String): Tex
 }
 
 @Composable
-internal fun HomeBotTextField(input: String, editable: Boolean, sending: Boolean,
+internal fun HomeBotTextField(input: String, editable: Boolean, sending: Boolean, canSend: Boolean,
     changed: (String) -> Unit, chooseBot: (HomeBot) -> Unit,
     onFocus: () -> Unit, onSend: () -> Unit, label: String, modifier: Modifier = Modifier) {
     val colors = scheduleColors()
@@ -99,8 +99,8 @@ internal fun HomeBotTextField(input: String, editable: Boolean, sending: Boolean
                 }.testTag("home_route_input").onFocusChanged { if (it.isFocused) onFocus() },
                 textStyle = LocalTextStyle.current.copy(color = colors.ink, fontSize = 14.sp, lineHeight = 21.sp),
                 cursorBrush = SolidColor(colors.accent), onTextLayout = { layout = it },
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { onSend() }),
+                keyboardOptions = KeyboardOptions(imeAction = if (canSend) ImeAction.Send else ImeAction.Default),
+                keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
                 decorationBox = { inner ->
                     Box(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp), contentAlignment = Alignment.CenterStart) {
                         Box(Modifier.fillMaxWidth().pointerInput(input, editable, sending) {

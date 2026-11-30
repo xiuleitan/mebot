@@ -101,6 +101,8 @@ internal data class TradingPositionPlanEntity(
     val positionKey: String,
     val stopLoss: String?,
     val takeProfit: String?,
+    val openingReason: String? = null,
+    val closingReason: String? = null,
 )
 
 @Entity(
@@ -194,6 +196,12 @@ internal interface TradingDao {
     @Query("SELECT * FROM trading_closed_positions WHERE scope = :scope AND symbol = :symbol AND closedAt >= :from")
     suspend fun closedPositions(scope: String, symbol: String, from: Long): List<TradingClosedPosition>
 
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM trading_closed_positions
+        WHERE scope = :scope AND symbol = :symbol AND positionSide = :positionSide AND closingTradeId = :closingTradeId)
+    """)
+    suspend fun closedPositionExists(scope: String, symbol: String, positionSide: String, closingTradeId: Long): Boolean
+
     @Upsert
     suspend fun saveClosedPositions(positions: List<TradingClosedPosition>)
 
@@ -218,11 +226,28 @@ internal interface TradingDao {
     @Query("SELECT * FROM trading_fills WHERE scope = :scope AND symbol = :symbol AND positionSide = :side AND time BETWEEN :from AND :through ORDER BY time DESC, tradeId DESC")
     suspend fun positionFills(scope: String, symbol: String, side: String, from: Long, through: Long): List<TradingFill>
 
-    @Query("SELECT * FROM trading_position_plans WHERE symbol = :symbol AND scope = (SELECT scope FROM trading_connection WHERE id = 1 AND ciphertext IS NOT NULL)")
+    @Query("""
+        SELECT * FROM trading_position_plans
+        WHERE symbol = :symbol AND scope = (SELECT scope FROM trading_connection WHERE id = 1 AND ciphertext IS NOT NULL)
+          AND positionKey NOT LIKE '%:close:%'
+    """)
     fun observePositionPlans(symbol: String): Flow<List<TradingPositionPlanEntity>>
 
     @Query("SELECT * FROM trading_position_plans WHERE scope = :scope AND symbol = :symbol AND positionKey = :key")
     suspend fun positionPlan(scope: String, symbol: String, key: String): TradingPositionPlanEntity?
+
+    @Query("""
+        SELECT * FROM trading_position_plans
+        WHERE scope = :scope AND symbol = :symbol AND positionKey LIKE :prefix || '%'
+          AND (openingReason IS NOT NULL OR closingReason IS NOT NULL)
+    """)
+    suspend fun positionReasonSnapshots(scope: String, symbol: String, prefix: String): List<TradingPositionPlanEntity>
+
+    @Query("""
+        UPDATE trading_position_plans SET openingReason = NULL, closingReason = NULL
+        WHERE scope = :scope AND symbol = :symbol AND positionKey IN (:keys)
+    """)
+    suspend fun clearSnapshotReasons(scope: String, symbol: String, keys: List<String>)
 
     @Upsert
     suspend fun savePositionPlan(plan: TradingPositionPlanEntity)

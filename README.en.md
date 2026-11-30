@@ -9,6 +9,10 @@
 
 mebot is a personal utility app for Android. The home screen brings together to-dos, upcoming events, and items that need attention. Schedules, quick notes, subscriptions, cycle records, and archives are stored on the device. The trading screen uses market data and read-only account access. For continuous price monitoring and mobile push, you can run the optional `probe-vps` service from this repository.
 
+## 0.21.24
+
+Tap the orange `bot?` button to choose a destination bot, check the resulting label, then tap the green arrow to send. Trading reviews now store opening and closing reasons, chart drawings appear as blue bands, and price alerts have a vibration toggle. The Room 41→42 migration preserves existing position data and plans.
+
 ## Features
 
 - **Home, schedules, and quick notes** show today's items, pin or rotate quick notes, and keep local drafts and attachments. Scheduled events can be edited manually and use the system calendar for on-time and advance reminders once access is granted.

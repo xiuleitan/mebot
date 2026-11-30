@@ -54,6 +54,7 @@ internal fun BotComposerWorkspace(
     onCollapsed: () -> Unit = {},
     notices: @Composable ColumnScope.() -> Unit = {},
     inputField: (@Composable (Modifier, () -> Unit, () -> Unit) -> Unit)? = null,
+    primaryButton: (@Composable (Modifier, () -> Unit) -> Unit)? = null,
     pendingMedia: @Composable (onAdd: () -> Unit) -> Unit = {},
     mediaPanel: @Composable (Modifier) -> Unit,
     toolbarActions: @Composable RowScope.() -> Unit = {},
@@ -162,7 +163,8 @@ internal fun BotComposerWorkspace(
                     }
                     BotComposerInput(input, editable, sending, canSend, mediaExpanded, addMedia,
                         onInputChanged, { mediaExpanded = false }, send, inputLabel, hasPendingMedia,
-                        placeholder = placeholder, pendingMedia = { pendingMedia(addMedia) }, inputField = inputField)
+                        placeholder = placeholder, pendingMedia = { pendingMedia(addMedia) },
+                        inputField = inputField, primaryButton = primaryButton)
                 }
                 AnimatedVisibility(mediaExpanded, enter = expandVertically(tween(260)) + fadeIn(tween(200)),
                     exit = shrinkVertically(tween(220)) + fadeOut(tween(150))) {
