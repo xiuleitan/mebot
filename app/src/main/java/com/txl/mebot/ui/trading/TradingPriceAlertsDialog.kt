@@ -75,6 +75,7 @@ import com.txl.mebot.R
 import com.txl.mebot.data.local.TradingPriceAlert
 import com.txl.mebot.data.trading.TradingContract
 import com.txl.mebot.data.trading.alerts.ProbeAlertException
+import com.txl.mebot.data.trading.alerts.ProfitStopAlertKind
 import com.txl.mebot.data.trading.alerts.TradingAlertDraft
 import com.txl.mebot.data.trading.alerts.TradingAlertKind
 import com.txl.mebot.data.trading.alerts.TradingAlertMode
@@ -195,19 +196,12 @@ internal fun TradingPriceAlertsDialog(
                         style = typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    if (endpoint == null) {
-                        Text(
-                            stringResource(R.string.trading_alert_connection_hint),
-                            color = colors.onSurfaceVariant, style = typography.bodySmall,
-                        )
-                        return@Column
-                    }
                     Column(
                         Modifier.weight(1f, fill = false).heightIn(max = 480.dp).fillMaxWidth()
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        if (!canNotify) {
+                        if (!canNotify && (endpoint != null || rules.isNotEmpty())) {
                             PriceAlertAction("开启交易提醒通知", enabled = !busy) {
                                 if (Build.VERSION.SDK_INT >= 33 && !notificationPermissionRequested) {
                                     notificationPermissionRequested = true
@@ -216,27 +210,34 @@ internal fun TradingPriceAlertsDialog(
                                     .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
                             }
                         }
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            TradingAlertMode.entries.forEach { item ->
-                                PriceAlertChoice(item.label, selected = mode == item, enabled = !busy) {
-                                    mode = item
-                                    threshold = ""
+                        if (endpoint == null && rules.isEmpty()) {
+                            Text(
+                                stringResource(R.string.trading_alert_connection_hint),
+                                color = colors.onSurfaceVariant, style = typography.bodySmall,
+                            )
+                        } else if (endpoint != null) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                TradingAlertMode.entries.forEach { item ->
+                                    PriceAlertChoice(item.label, selected = mode == item, enabled = !busy) {
+                                        mode = item
+                                        threshold = ""
+                                    }
                                 }
                             }
-                        }
-                        val thresholdLabel = when (mode) {
-                            TradingAlertMode.TARGET -> "目标标记价"
-                            TradingAlertMode.WINDOW -> if (unit == "percent") "涨跌幅（%）" else "涨跌价差"
-                            TradingAlertMode.OPENING_OPPORTUNITY -> "预期开单价（USDT）"
-                        }
-                        PriceAlertInput(threshold, { threshold = it.take(48) }, thresholdLabel, enabled = !busy,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
-                        if (mode == TradingAlertMode.WINDOW) {
-                            PriceAlertInput(minutes, { minutes = it.filter(Char::isDigit).take(6) }, "窗口分钟数",
-                                enabled = !busy, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                PriceAlertChoice("百分比", selected = unit == "percent", enabled = !busy) { unit = "percent" }
-                                PriceAlertChoice("价差", selected = unit == "absolute", enabled = !busy) { unit = "absolute" }
+                            val thresholdLabel = when (mode) {
+                                TradingAlertMode.TARGET -> "目标标记价"
+                                TradingAlertMode.WINDOW -> if (unit == "percent") "涨跌幅（%）" else "涨跌价差"
+                                TradingAlertMode.OPENING_OPPORTUNITY -> "预期开单价（USDT）"
+                            }
+                            PriceAlertInput(threshold, { threshold = it.take(48) }, thresholdLabel, enabled = !busy,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
+                            if (mode == TradingAlertMode.WINDOW) {
+                                PriceAlertInput(minutes, { minutes = it.filter(Char::isDigit).take(6) }, "窗口分钟数",
+                                    enabled = !busy, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    PriceAlertChoice("百分比", selected = unit == "percent", enabled = !busy) { unit = "percent" }
+                                    PriceAlertChoice("价差", selected = unit == "absolute", enabled = !busy) { unit = "absolute" }
+                                }
                             }
                         }
                         if (rules.isNotEmpty()) {
@@ -270,7 +271,7 @@ internal fun TradingPriceAlertsDialog(
                                 style = typography.bodySmall)
                         }
                     }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    if (endpoint != null) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         FilledTonalButton(
                             enabled = !busy && canNotify && threshold.isNotBlank(),
                             onClick = hapticAction {
@@ -376,7 +377,8 @@ internal fun TradingAlertRuleRow(rule: TradingPriceAlert, enabled: Boolean, onRe
         else -> kind?.label.orEmpty()
     }
     val threshold = rule.threshold + if (rule.unit == "percent") "%" else ""
-    val label = "$kindText $threshold"
+    val label = if (rule.kind == ProfitStopAlertKind) stringResource(R.string.trading_move_stop_alert, threshold)
+        else "$kindText $threshold"
     Row(
         Modifier.fillMaxWidth().heightIn(min = 22.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),

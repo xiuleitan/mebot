@@ -48,9 +48,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.txl.mebot.R
 import com.txl.mebot.data.trading.TradingPerformance
 import com.txl.mebot.data.trading.TradingProblem
-import com.txl.mebot.data.trading.TradingReturnPoint
+import com.txl.mebot.data.trading.TradingProfitPoint
+import com.txl.mebot.data.trading.TradingYuanRate
 import com.txl.mebot.ui.common.hapticAction
+import java.math.BigDecimal
+import java.math.RoundingMode
 import java.time.Instant
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import kotlin.math.abs
@@ -62,7 +66,7 @@ import kotlinx.coroutines.flow.map
 private val SettlementDate = DateTimeFormatter.ofPattern("MM-dd").withZone(ZoneOffset.UTC)
 
 @Composable
-internal fun TradingPerformanceDialog(observe: () -> Flow<TradingPerformance?>, onDismiss: () -> Unit) {
+internal fun TradingPerformanceDialog(observe: () -> Flow<TradingPerformance?>, yuanRate: TradingYuanRate?, onDismiss: () -> Unit) {
     val result by remember {
         observe().map { Result.success(it) }.catch { emit(Result.failure(it)) }
     }.collectAsStateWithLifecycle(initialValue = null)
@@ -91,7 +95,7 @@ internal fun TradingPerformanceDialog(observe: () -> Flow<TradingPerformance?>, 
                 val loaded = result
                 val report = loaded?.getOrNull()
                 if (report != null) {
-                    TradingPerformanceOverview(report)
+                    TradingPerformanceOverview(report, yuanRate)
                 } else {
                     val message = when {
                         loaded == null -> stringResource(R.string.trading_performance_loading)
@@ -106,13 +110,13 @@ internal fun TradingPerformanceDialog(observe: () -> Flow<TradingPerformance?>, 
 }
 
 @Composable
-private fun TradingPerformanceOverview(report: TradingPerformance) {
+internal fun TradingPerformanceOverview(report: TradingPerformance, yuanRate: TradingYuanRate?) {
     val colors = MaterialTheme.colorScheme
     val fonts = MaterialTheme.typography
     val metrics = listOf(
-        Triple(R.string.trading_performance_profit, report.profit?.let { formatPrice(it.toPlainString()) + " USDT" }, pnlColor(report.profit)),
+        Triple(R.string.trading_performance_profit, report.profit?.let { formatTradingMoney(it, yuanRate, showPositiveSign = true) }, pnlColor(report.profit)),
         Triple(R.string.trading_performance_month, report.monthReturnPercent?.toDouble()?.let(::performancePercent), pnlColor(report.monthReturnPercent)),
-        Triple(R.string.trading_performance_withdrawn, report.withdrawn?.let { formatPrice(it.toPlainString()) + " USDT" }, colors.onSurface),
+        Triple(R.string.trading_performance_withdrawn, report.withdrawn?.let { formatTradingMoney(it, yuanRate) }, colors.onSurface),
         Triple(R.string.trading_performance_win_rate, report.winRatePercent?.let(::performancePercent), colors.onSurface),
         Triple(R.string.trading_performance_drawdown, report.maxDrawdownPercent?.toDouble()?.let(::performancePercent), colors.onSurface),
         Triple(R.string.trading_performance_frequency, report.closesPerWeek?.let {
@@ -138,29 +142,40 @@ private fun TradingPerformanceOverview(report: TradingPerformance) {
             }
         }
         Text(stringResource(R.string.trading_performance_sources), style = fonts.labelSmall, color = colors.onSurfaceVariant)
-        if (report.returns.size > 1) {
-            TradingReturnCurve(report.returns)
+        Text(
+            if (yuanRate == null) stringResource(R.string.trading_performance_exchange_rate_pending) else stringResource(
+                R.string.trading_performance_exchange_rate,
+                yuanRate.fetchedAt.atZone(ZoneId.systemDefault()).toLocalDate().toString(),
+                yuanRate.yuanPerUsdt.setScale(4, RoundingMode.HALF_UP).stripTrailingZeros().toPlainString(),
+            ),
+            style = fonts.labelSmall,
+            color = colors.onSurfaceVariant,
+        )
+        if (report.profitHistory.size > 1) {
+            TradingProfitCurve(report.profitHistory, yuanRate)
         } else {
-            val hint = if (report.through == null) R.string.trading_performance_pending else R.string.trading_performance_no_return
-            Text(stringResource(hint), style = fonts.bodySmall, color = colors.onSurfaceVariant)
+            Text(stringResource(R.string.trading_performance_pending), style = fonts.bodySmall, color = colors.onSurfaceVariant)
         }
     }
 }
 
 @Composable
-private fun TradingReturnCurve(points: List<TradingReturnPoint>) {
+private fun TradingProfitCurve(points: List<TradingProfitPoint>, yuanRate: TradingYuanRate?) {
     val colors = MaterialTheme.colorScheme
     val fonts = MaterialTheme.typography
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
     val axisStyle = fonts.labelSmall.copy(color = colors.onSurfaceVariant, fontFeatureSettings = "tnum")
-    val values = remember(points) { points.map { it.percent.toDouble() } }
+    val values = remember(points) { points.map { it.amountUsdt.toDouble() } }
     val low = values.min()
     val high = values.max()
     val inset = if (low == high) max(abs(high) * 0.01, 0.03) else max((high - low) * 0.1, 0.015)
     val ceiling = high + inset
     val range = ceiling - (low - inset)
-    val axisNumbers = (0..3).map { index -> measurer.measure(performancePercent(ceiling - range * index / 3), axisStyle) }
+    val axisNumbers = (0..3).map { index ->
+        val valueUsdt = BigDecimal.valueOf(ceiling - range * index / 3)
+        measurer.measure(formatTradingMoney(valueUsdt, yuanRate), axisStyle)
+    }
     val footers = listOf(points.first(), points.last()).distinctBy { it.time }.map {
         measurer.measure(settlementDate(it.time), axisStyle)
     }
@@ -175,7 +190,7 @@ private fun TradingReturnCurve(points: List<TradingReturnPoint>) {
     var selected by remember(points) { mutableIntStateOf(points.lastIndex) }
     val point = points[selected]
     val shownDate = settlementDate(point.time)
-    val shownValue = performancePercent(point.percent.toDouble())
+    val shownValue = formatTradingMoney(point.amountUsdt, yuanRate, showPositiveSign = true)
     val lineColor = colors.primary
     fun selectAt(x: Float, width: Int) {
         val location = (x - left) / (width - left - axisWidth).coerceAtLeast(1f)

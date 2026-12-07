@@ -3,6 +3,11 @@ package com.txl.mebot.ui.trading
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
+import android.graphics.RenderEffect
+import android.graphics.Shader
+import android.os.Build
+import android.os.SystemClock
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -12,23 +17,39 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollDispatcher
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.Velocity
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.txl.mebot.R
 import com.txl.mebot.data.local.TradingCandle
 import com.txl.mebot.data.local.TradingFill
 import com.txl.mebot.data.local.TradingLine
@@ -38,6 +59,7 @@ import com.txl.mebot.data.trading.TradingHistory
 import com.txl.mebot.data.trading.TradingInterval
 import com.txl.mebot.data.trading.TradingLineMove
 import com.txl.mebot.data.trading.TradingPoint
+import com.txl.mebot.data.trading.TradingStopProtection
 import java.io.ByteArrayInputStream
 import java.util.TimeZone
 import kotlin.math.abs
@@ -47,9 +69,56 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
-internal data class TradingChartStopLoss(val price: String, val side: String)
+internal enum class TradingChartPositionLevelKind { STOP_LOSS, PLAN_STOP_LOSS, TAKE_PROFIT, BUY_ORDER, SELL_ORDER, TRAILING_STOP }
+
+internal data class TradingChartPositionLevel(val price: String, val side: String?, val kind: TradingChartPositionLevelKind)
 
 private val ChartPageScrollConnection = object : NestedScrollConnection {}
+private val StopNoticeAutoSize = TextAutoSize.StepBased(minFontSize = 14.sp, maxFontSize = 64.sp, stepSize = 1.sp)
+
+@StringRes
+internal fun TradingStopProtection.marketMaskMessage(chart: Boolean): Int? = when (this) {
+    TradingStopProtection.CLEAR -> null
+    TradingStopProtection.CHECKING -> R.string.trading_stop_checking
+    TradingStopProtection.UNVERIFIED -> R.string.trading_stop_unverified
+    TradingStopProtection.MISSING_STOP ->
+        if (chart) R.string.trading_stop_required_chart else R.string.trading_stop_required_price
+    TradingStopProtection.MOVE_STOP_REQUIRED ->
+        if (chart) R.string.trading_move_stop_chart else R.string.trading_move_stop_price
+}
+
+internal val TradingStopProtection.warningColor: ComposeColor?
+    get() = when (this) {
+        TradingStopProtection.MISSING_STOP -> TradingControlGold
+        TradingStopProtection.MOVE_STOP_REQUIRED -> TradingUp
+        else -> null
+    }
+
+@Composable
+internal fun ChartProtectionNotice(protection: TradingStopProtection, modifier: Modifier = Modifier) {
+    val message = protection.marketMaskMessage(chart = true) ?: return
+    val warningColor = protection.warningColor
+    val stopRequired = warningColor != null
+    val noticeModifier = if (stopRequired) modifier.fillMaxWidth() else modifier
+    val typography = MaterialTheme.typography
+    Surface(
+        modifier = noticeModifier.padding(12.dp),
+        shape = RoundedCornerShape(8.dp),
+        color = TradingChartBackground,
+        contentColor = warningColor ?: MaterialTheme.colorScheme.onSurfaceVariant,
+    ) {
+        Text(
+            stringResource(message),
+            Modifier.padding(horizontal = if (stopRequired) 8.dp else 16.dp, vertical = 10.dp),
+            style = if (stopRequired) {
+                typography.headlineMedium.copy(fontWeight = FontWeight.SemiBold, lineHeight = TextUnit.Unspecified)
+            } else typography.titleSmall,
+            textAlign = TextAlign.Center,
+            maxLines = if (stopRequired) 1 else Int.MAX_VALUE,
+            autoSize = if (stopRequired) StopNoticeAutoSize else null,
+        )
+    }
+}
 
 @Composable
 internal fun TradingChart(
@@ -73,11 +142,13 @@ internal fun TradingChart(
     lines: List<TradingLine> = emptyList(),
     onMoveLine: (TradingContract, TradingLineMove, (Boolean) -> Unit) -> Unit = { _, _, done -> done(false) },
     referencePrice: Double? = null,
-    stopLosses: List<TradingChartStopLoss> = emptyList(),
+    positionLevels: List<TradingChartPositionLevel> = emptyList(),
     initialBarSpace: Float? = null,
     onBarSpaceChanged: (Float) -> Unit = {},
+    priceAxisInverted: Boolean = false,
     scrollPageVertically: Boolean = false,
     showCrosshairPriceChange: Boolean = false,
+    stopProtection: TradingStopProtection = TradingStopProtection.CLEAR,
     foreground: (@Composable BoxScope.() -> Unit)? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -103,6 +174,7 @@ internal fun TradingChart(
             modifier = Modifier.fillMaxSize().then(scrollModifier),
             onRelease = { it.chart.release() },
             update = { host ->
+                host.setMarketMasked(stopProtection.masksMarket)
                 val view = host.chart
                 view.onFill = onFill
                 view.onLine = onLine
@@ -122,25 +194,55 @@ internal fun TradingChart(
                     focusTime = focusTime, focusRequest = focusRequest, positionRange = positionRange,
                     fillQuantityLabels = fillQuantityLabels, hasLater = hasLater,
                     initialRightMarginFraction = initialRightMarginFraction, referencePrice = referencePrice,
-                    stopLosses = stopLosses,
+                    positionLevels = positionLevels,
                     initialBarSpace = initialBarSpace,
+                    priceAxisInverted = priceAxisInverted,
                     customCrosshair = showCrosshairPriceChange,
                     scrollPageVertically = scrollPageVertically,
                 ))
             },
         )
-        if (foreground != null) foreground(this)
+        if (stopProtection.masksMarket) ChartProtectionNotice(stopProtection, Modifier.align(Alignment.Center))
+        else if (foreground != null) foreground(this)
     }
 }
 
 internal class TradingChartHost<T : View>(context: Context, val chart: T) : FrameLayout(context) {
     private var ownsTouch = false
+    private var marketMasked = false
 
     init {
         addView(chart, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 
+    fun setMarketMasked(masked: Boolean) {
+        if (marketMasked == masked) return
+        marketMasked = masked
+        if (masked && ownsTouch) {
+            val now = SystemClock.uptimeMillis()
+            val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+            try {
+                super.dispatchTouchEvent(cancel)
+            } finally {
+                cancel.recycle()
+                endTouch()
+            }
+        }
+        importantForAccessibility = if (masked) IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            else IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        descendantFocusability = if (masked) FOCUS_BLOCK_DESCENDANTS else FOCUS_BEFORE_DESCENDANTS
+        if (masked) chart.clearFocus()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val radius = resources.displayMetrics.density * 16f
+            chart.setRenderEffect(if (masked) RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP) else null)
+            chart.alpha = if (masked) 0.36f else 1f
+        } else {
+            chart.alpha = if (masked) 0f else 1f
+        }
+    }
+
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (marketMasked) return false
         val action = event.actionMasked
         if (action == MotionEvent.ACTION_DOWN) {
             // AndroidView passes the request to Compose before the outer list starts a drag.
@@ -153,6 +255,11 @@ internal class TradingChartHost<T : View>(context: Context, val chart: T) : Fram
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) endTouch()
         }
     }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
+        !marketMasked && super.dispatchGenericMotionEvent(event)
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean = !marketMasked && super.dispatchKeyEvent(event)
 
     override fun requestDisallowInterceptTouchEvent(disallowIntercept: Boolean) {
         if (disallowIntercept || !ownsTouch) super.requestDisallowInterceptTouchEvent(disallowIntercept)
@@ -199,8 +306,9 @@ private data class ChartContent(
     val hasLater: Boolean,
     val initialRightMarginFraction: Double?,
     val referencePrice: Double?,
-    val stopLosses: List<TradingChartStopLoss>,
+    val positionLevels: List<TradingChartPositionLevel>,
     val initialBarSpace: Float?,
+    val priceAxisInverted: Boolean,
     val customCrosshair: Boolean,
     val scrollPageVertically: Boolean,
 )
@@ -286,14 +394,15 @@ private class TradingChartView(context: Context, private val scope: CoroutineSco
             } ?: JSONObject.NULL)
         }
         if (old?.customCrosshair != content.customCrosshair) changes.put("customCrosshair", content.customCrosshair)
+        if (old?.priceAxisInverted != content.priceAxisInverted) changes.put("priceAxisInverted", content.priceAxisInverted)
         if (old?.scrollPageVertically != content.scrollPageVertically) changes.put("scrollPageVertically", content.scrollPageVertically)
         if (windowChanged || old?.referencePrice != content.referencePrice) {
             changes.put("referencePrice", content.referencePrice ?: JSONObject.NULL)
         }
-        if (windowChanged || old?.stopLosses != content.stopLosses) {
-            changes.put("stopLosses", JSONArray().apply {
-                content.stopLosses.forEach {
-                    put(JSONObject().put("price", it.price).put("side", it.side))
+        if (windowChanged || old?.positionLevels != content.positionLevels) {
+            changes.put("positionLevels", JSONArray().apply {
+                content.positionLevels.forEach {
+                    put(JSONObject().put("price", it.price).put("kind", it.kind.name).put("side", it.side))
                 }
             })
         }

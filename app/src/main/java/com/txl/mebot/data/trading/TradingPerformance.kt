@@ -26,7 +26,7 @@ internal data class TradingPerformanceDay(
 
 internal data class TradingPerformanceClose(val closedAt: Long, val realizedPnl: String)
 
-internal data class TradingReturnPoint(val time: Long, val percent: BigDecimal)
+internal data class TradingProfitPoint(val time: Long, val amountUsdt: BigDecimal)
 
 internal data class TradingPerformance(
     val from: Long? = null,
@@ -37,7 +37,7 @@ internal data class TradingPerformance(
     val winRatePercent: Double? = null,
     val maxDrawdownPercent: BigDecimal? = null,
     val closesPerWeek: Double? = null,
-    val returns: List<TradingReturnPoint> = emptyList(),
+    val profitHistory: List<TradingProfitPoint> = emptyList(),
 )
 
 internal fun dailyTransfers(from: Long, through: Long, transfers: List<TradingWalletTransfer>): TradingDailyTransfers {
@@ -82,13 +82,14 @@ internal fun summarizeTradingPerformance(
     }
     var peak = BigDecimal.ONE
     var drawdown = BigDecimal.ZERO
-    val returns = mutableListOf(TradingReturnPoint(first.time, BigDecimal.ZERO))
+    val profitHistory = mutableListOf(TradingProfitPoint(first.time, BigDecimal.ZERO))
     for (index in start + 1..end) {
         val previous = days[index - 1]
         val current = days[index]
         val flow = checkNotNull(current.transfers)
         val netProfit = current.balance - previous.balance - flow.deposited + flow.withdrawn
         profit += netProfit
+        profitHistory += TradingProfitPoint(current.time, profit)
         withdrawn += flow.withdrawn
 
         // Modified Dietz weights a transfer by the fraction of the period it stayed in the wallet.
@@ -102,7 +103,6 @@ internal fun summarizeTradingPerformance(
         growth?.let { value ->
             peak = maxOf(peak, value)
             drawdown = maxOf(drawdown, (peak - value).divide(peak, ReturnPrecision))
-            returns += TradingReturnPoint(current.time, value.asReturnPercent())
         }
         if (tradingDay(current.time) >= monthStart) {
             monthGrowth = if (tradingDay(previous.time) < monthStart - 1) null
@@ -117,7 +117,7 @@ internal fun summarizeTradingPerformance(
         monthReturnPercent = monthGrowth?.asReturnPercent(),
         withdrawn = withdrawn,
         maxDrawdownPercent = drawdown.movePointRight(2).takeIf { growth != null },
-        returns = returns,
+        profitHistory = profitHistory,
     )
 }
 

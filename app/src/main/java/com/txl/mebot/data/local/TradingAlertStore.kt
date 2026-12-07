@@ -8,6 +8,8 @@ import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Upsert
+import com.txl.mebot.data.trading.alerts.ProfitStopAlertKind
+import com.txl.mebot.data.trading.alerts.ProfitStopAlertOwnerPrefix
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "trading_alert_connection")
@@ -71,8 +73,12 @@ internal interface TradingAlertDao {
     @Query("""
         SELECT EXISTS(
             SELECT 1 FROM trading_price_alerts
-            WHERE deviceId = (SELECT deviceId FROM trading_alert_connection WHERE id = 1)
-            AND symbol = :symbol AND status IN ('active', 'cancelling')
+            WHERE symbol = :symbol AND (
+                (deviceId = (SELECT deviceId FROM trading_alert_connection WHERE id = 1) AND status IN ('active', 'cancelling'))
+                OR (deviceId = '$ProfitStopAlertOwnerPrefix' ||
+                    (SELECT scope FROM trading_connection WHERE id = 1 AND ciphertext IS NOT NULL)
+                    AND kind = '$ProfitStopAlertKind' AND status IN ('active', 'triggered'))
+            )
         )
     """)
     fun observeHasActiveAlerts(symbol: String): Flow<Boolean>
@@ -95,11 +101,36 @@ internal interface TradingAlertDao {
 
     @Query("""
         SELECT * FROM trading_price_alerts
-        WHERE deviceId = (SELECT deviceId FROM trading_alert_connection WHERE id = 1) AND symbol = :symbol
-        AND status IN ('pending', 'active', 'cancelling')
+        WHERE symbol = :symbol AND (
+            (deviceId = (SELECT deviceId FROM trading_alert_connection WHERE id = 1)
+                AND status IN ('pending', 'active', 'cancelling'))
+            OR (deviceId = '$ProfitStopAlertOwnerPrefix' ||
+                (SELECT scope FROM trading_connection WHERE id = 1 AND ciphertext IS NOT NULL)
+                AND kind = '$ProfitStopAlertKind' AND status IN ('active', 'triggered'))
+        )
         ORDER BY createdAt DESC
     """)
     fun observeOpenRules(symbol: String): Flow<List<TradingPriceAlert>>
+
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM trading_price_alerts
+        WHERE deviceId = '$ProfitStopAlertOwnerPrefix' ||
+            (SELECT scope FROM trading_connection WHERE id = 1 AND ciphertext IS NOT NULL)
+          AND kind = '$ProfitStopAlertKind' AND status = 'triggered')
+    """)
+    fun observeMoveStopRequired(): Flow<Boolean>
+
+    @Query("SELECT * FROM trading_price_alerts WHERE deviceId = :owner AND kind = '$ProfitStopAlertKind' AND status = 'active'")
+    fun observeArmedProfitAlerts(owner: String): Flow<List<TradingPriceAlert>>
+
+    @Query("""
+        SELECT * FROM trading_price_alerts WHERE deviceId = :owner AND kind = '$ProfitStopAlertKind'
+          AND status IN ('active', 'triggered', 'satisfied')
+    """)
+    suspend fun profitAlerts(owner: String): List<TradingPriceAlert>
+
+    @Query("DELETE FROM trading_price_alerts WHERE kind = '$ProfitStopAlertKind'")
+    suspend fun clearProfitAlerts()
 
     @Query("""
         SELECT * FROM trading_price_alert_events

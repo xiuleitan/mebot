@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="1254"
+    android:viewportHeight="1254">
+    <group
+        android:pivotX="627"
+        android:pivotY="627"
+        android:scaleX="0.74"
+        android:scaleY="0.74"
+        android:translateY="-8">
+        <path
+            android:strokeColor="#FCB51A"
+            android:strokeWidth="45"
+            android:strokeLineCap="round"
+            android:pathData="M635.5,286 V362 M458.5,359.5 L509,409.5 M812.5,359.5 L764,409.5 M371.5,520 H443 M829.5,520 H901" />
+        <path
+            android:pathData="M495.5,568.7 C493,488 556.8,421 635.9,421 C715,421 778.5,488 776.3,568.7 C745,573.1 710.7,583.1 685.5,594.6 C618,578.4 555.8,565.8 495.5,568.7 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:startX="636"
+                    android:startY="422"
+                    android:endX="636"
+                    android:endY="595"
+                    android:startColor="#FDB91A"
+                    android:centerColor="#FDB319"
+                    android:endColor="#FE991B"
+                    android:type="linear" />
+            </aapt:attr>
+        </path>
+        <path
+            android:fillColor="#7AAD53"
+            android:pathData="M192,673 C323,581 471,570 577,604 C444,603 316,629 192,673 Z M697,615 C817,569 937,590 1063,673 C945,629 821,611 697,615 Z" />
+        <path
+            android:pathData="M685,613 C609,625 508,654 497,694 C488,729 558,745 621,764 C680,782 719,808 641,848 C562,887 369,923 286,1021 L695,1021 C783,974 875,920 875,850 C875,772 787,745 694,725 C627,710 576,698 578,676 C580,655 644,627 685,613 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:startX="635"
+                    android:startY="613"
+                    android:endX="506"
+                    android:endY="1021"
+                    android:startColor="#4D7BA4"
+                    android:endColor="#5283AD"
+                    android:type="linear" />
+            </aapt:attr>
+        </path>
+    </group>
+</vector>

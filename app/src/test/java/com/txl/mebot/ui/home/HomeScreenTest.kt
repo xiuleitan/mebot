@@ -98,6 +98,8 @@ class HomeScreenTest {
         }) { screen ->
             val luckyCat = screen.decor.context.getString(R.string.launcher_icon_lucky_cat)
             assertTrue(screen.nodes().any { it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text == luckyCat } == true })
+            val morningLight = screen.decor.context.getString(R.string.launcher_icon_morning_light)
+            assertTrue(screen.nodes().any { it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text == morningLight } == true })
             fun option(theme: AppTheme): SemanticsNode {
                 val title = screen.decor.context.getString(theme.title)
                 return screen.nodes().single { node ->

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -70,6 +71,8 @@ import com.txl.mebot.data.trading.PositionAlertChoice
 import com.txl.mebot.data.trading.TradingContract
 import com.txl.mebot.data.trading.TradingPosition
 import com.txl.mebot.data.trading.TradingPositionDetails
+import com.txl.mebot.data.trading.TradingExitKind
+import com.txl.mebot.data.trading.TradingExitLevel
 import com.txl.mebot.data.trading.TradingPositionPlan
 import com.txl.mebot.data.trading.TradingTrendDirection
 import com.txl.mebot.data.trading.alertTarget
@@ -99,11 +102,12 @@ private val PositionBorderLight = Color(0xFFFFF0BC)
 internal fun TradingPositionCard(
     contract: TradingContract,
     details: TradingPositionDetails,
-    plan: TradingPositionPlan,
+    initialStopLoss: String?,
     markPrice: BigDecimal?,
     openingReason: String?,
     editorFocus: TradingReasonEditorFocus,
     animateBorder: Boolean = true,
+    binanceExitLevels: List<TradingExitLevel> = emptyList(),
     onSaveOpeningReason: (String, (Boolean) -> Unit) -> Unit,
     onClick: () -> Unit,
 ) {
@@ -160,7 +164,7 @@ internal fun TradingPositionCard(
                 )
             }
         }
-        TradingPositionCardBody(contract, details, plan, markPrice, onClick)
+        TradingPositionCardBody(contract, details, initialStopLoss, markPrice, binanceExitLevels, onClick)
     }
 }
 
@@ -179,12 +183,14 @@ private fun PathMeasure.copyBorderHighlight(path: Path, end: Float, distance: Fl
 private fun TradingPositionCardBody(
     contract: TradingContract,
     details: TradingPositionDetails,
-    plan: TradingPositionPlan,
+    initialStopLoss: String?,
     markPrice: BigDecimal?,
+    binanceExitLevels: List<TradingExitLevel>,
     onClick: () -> Unit,
 ) {
     val position = details.position
-    val metrics = tradingPositionMetrics(position, plan, markPrice)
+    val exitPrices = remember(binanceExitLevels) { binanceExitLevels.groupBy({ it.kind }, { it.price }) }
+    val metrics = tradingPositionMetrics(position, initialStopLoss, markPrice)
     val colors = MaterialTheme.colorScheme
     val typography = MaterialTheme.typography
     val isLong = position.side == "LONG"
@@ -199,7 +205,11 @@ private fun TradingPositionCardBody(
     val weekday = openingDay?.getDisplayName(TextStyle.FULL, Locale.SIMPLIFIED_CHINESE)
         ?: stringResource(R.string.trading_position_day_unrecorded)
     val weekend = openingDay == DayOfWeek.SATURDAY || openingDay == DayOfWeek.SUNDAY
-    val pnl = metrics.floatingPnl
+    val returnPercent = metrics.returnPercent
+    val returnText = returnPercent?.let {
+        val sign = if (it.signum() > 0) "+" else ""
+        "$sign${it.stripTrailingZeros().toPlainString()}%"
+    } ?: "—"
     val risk = metrics.riskMultiple?.let { (if (it.signum() > 0) "+" else "") + it.toPlainString() + "R" } ?: "—"
 
     Surface(
@@ -252,10 +262,34 @@ private fun TradingPositionCardBody(
                 colors.onSurfaceVariant,
             )
             PositionValueRow(
-                stringResource(R.string.trading_position_floating_pnl, formatTradingPnl(pnl)),
+                stringResource(R.string.trading_position_floating_pnl, returnText),
                 stringResource(R.string.trading_position_entry_value, formatPrice(metrics.entryValue.toPlainString())),
-                pnlColor(pnl),
+                pnlColor(returnPercent),
             )
+            if (exitPrices.isNotEmpty()) {
+                val style = typography.labelLarge.copy(fontFeatureSettings = "tnum")
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (kind in TradingExitKind.entries) {
+                        val prices = exitPrices[kind].orEmpty()
+                        if (prices.isEmpty()) {
+                            Spacer(Modifier.weight(1f))
+                            continue
+                        }
+                        val formatted = prices.joinToString(" / ") {
+                            formatPrice(it, maxOf(contract.priceDecimals, it.substringAfter('.', "").length))
+                        }
+                        val isStop = kind == TradingExitKind.STOP_LOSS
+                        val label = if (isStop) R.string.trading_position_stop_prices else R.string.trading_position_take_profit_prices
+                        Text(
+                            stringResource(label, formatted),
+                            modifier = Modifier.weight(1f),
+                            style = style,
+                            color = if (isStop) TradingDown else TradingUp,
+                            textAlign = if (isStop) TextAlign.Start else TextAlign.End,
+                        )
+                    }
+                }
+            }
         }
     }
 }

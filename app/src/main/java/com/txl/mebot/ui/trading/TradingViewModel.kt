@@ -23,25 +23,33 @@ import com.txl.mebot.data.trading.MarketQuote
 import com.txl.mebot.data.trading.MarketTick
 import com.txl.mebot.data.trading.POSITION_HISTORY_PAGE
 import com.txl.mebot.data.trading.PositionAlertChoice
+import com.txl.mebot.data.trading.TradingAccountKind
 import com.txl.mebot.data.trading.TradingContract
+import com.txl.mebot.data.trading.TradingExchangeRateWorker
+import com.txl.mebot.data.trading.TradingExitLevel
 import com.txl.mebot.data.trading.TradingHistory
 import com.txl.mebot.data.trading.TradingHistorySummary
 import com.txl.mebot.data.trading.TradingInterval
 import com.txl.mebot.data.trading.TradingLineMove
+import com.txl.mebot.data.trading.TradingOpenOrder
 import com.txl.mebot.data.trading.TradingPoint
 import com.txl.mebot.data.trading.TradingPositionDetails
 import com.txl.mebot.data.trading.TradingPositionKey
 import com.txl.mebot.data.trading.TradingPositionPlan
 import com.txl.mebot.data.trading.TradingPositionReasons
+import com.txl.mebot.data.trading.TradingPositionSnapshot
 import com.txl.mebot.data.trading.TradingProblem
 import com.txl.mebot.data.trading.TradingReviewSnapshot
+import com.txl.mebot.data.trading.TradingStopProtection
 import com.txl.mebot.data.trading.TradingTrend
 import com.txl.mebot.data.trading.TradingTrendDirection
 import com.txl.mebot.data.trading.TradingWatchlistEntry
 import com.txl.mebot.data.trading.alerts.ProbeAlertException
+import com.txl.mebot.data.trading.observeTradingWeek
 import com.txl.mebot.data.trading.tradingProblem
 import java.math.BigDecimal
 import com.txl.mebot.data.trading.news.TradingNewsRegistrationWorker
+import com.txl.mebot.data.trading.news.observeRecentTradingMessages
 import com.txl.mebot.data.trading.news.observeTradingNewsDay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -61,6 +69,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
@@ -72,7 +81,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
-private const val OnlyCurrentPositionPreference = "only_current_position"
+private const val FillScopePreference = "fill_scope"
+private const val LegacyOnlyCurrentPositionPreference = "only_current_position"
 private const val ChartBarSpacePreference = "chart_bar_space"
 private const val WatchlistTitlePreference = "watchlist_title"
 private const val DefaultChartBarSpace = 6f
@@ -89,6 +99,14 @@ internal enum class TradingPushStatus {
         get() = this == CONNECTED || this == OFFLINE || this == UNCONFIRMED
 }
 
+internal enum class TradingFillScope(val label: Int) {
+    ALL(R.string.trading_fill_scope_all),
+    CURRENT(R.string.trading_fill_scope_current),
+    HIDDEN(R.string.trading_fill_scope_hidden);
+
+    fun next(): TradingFillScope = entries[(ordinal + 1) % entries.size]
+}
+
 private fun ConnectivityManager.observeDefaultNetwork(): Flow<Network?> = callbackFlow<Unit> {
     val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) { trySend(Unit) }
@@ -101,7 +119,7 @@ private fun ConnectivityManager.observeDefaultNetwork(): Flow<Network?> = callba
 
 internal data class TradingState(
     val contract: TradingContract = TradingContract.BTC,
-    val interval: TradingInterval = TradingInterval.M15,
+    val interval: TradingInterval = TradingInterval.H1,
     val pendingInterval: TradingInterval? = null,
     val bars: List<TradingCandle> = emptyList(),
     val tick: TradingCandle? = null,
@@ -114,15 +132,19 @@ internal data class TradingState(
     val trend: Result<TradingTrend?>? = null,
     val note: String? = null,
     val connected: Boolean = false,
+    val accountKind: TradingAccountKind? = null,
+    val stopProtection: TradingStopProtection = TradingStopProtection.CHECKING,
     val positions: List<TradingPositionDetails>? = null,
     val openPositionSymbols: Set<String> = emptySet(),
+    val binanceExitLevels: Result<Map<TradingPositionKey, List<TradingExitLevel>>>? = null,
+    val pendingOrders: List<TradingOpenOrder> = emptyList(),
     val positionPlans: Map<TradingPositionKey, TradingPositionPlan> = emptyMap(),
     val positionsProblem: TradingProblem? = null,
     val closedPositions: List<TradingClosedPosition> = emptyList(),
     val historySummary: TradingHistorySummary? = null,
     val hasMoreClosedPositions: Boolean = false,
     val fills: List<TradingFill> = emptyList(),
-    val onlyCurrentPosition: Boolean = false,
+    val fillScope: TradingFillScope = TradingFillScope.ALL,
     val lines: List<TradingLine> = emptyList(),
     val notice: String? = null,
 ) {
@@ -134,6 +156,10 @@ internal data class TradingState(
 internal class TradingViewModel(application: Application) : AndroidViewModel(application) {
     private val container = (application as MebotApplication).container
     private val repository = container.trading
+    val moveStopRequired = repository.moveStopRequired
+    val lastAccountClose = repository.lastAccountClose
+    val weeklyOpeningCount = observeTradingWeek(application).flatMapLatest(repository::weeklyOpeningCount)
+    val yuanRate = container.tradingExchangeRates.observe()
     internal val priceAlerts get() = container.tradingAlerts
     private val news = container.tradingNews
     private val newsDay = observeTradingNewsDay(application).onEach { day ->
@@ -144,6 +170,7 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
     val latestNews = newsDay.flatMapLatest(news::latest)
     val newsHistory = newsDay.flatMapLatest(news::history)
     val hasUnreadNews = newsDay.flatMapLatest(news::hasUnread)
+    val hasRecentMessages = observeRecentTradingMessages(application, news::messageTimes)
 
     suspend fun markNewsOpened(): Set<String> = try {
         news.markOpened()
@@ -167,18 +194,19 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
             .takeIf { it in ChartBarSpaceRange } ?: DefaultChartBarSpace
     private val mutable = MutableStateFlow(TradingState(
         contract = TradingContract.defaults.firstOrNull { it.symbol == display.getString("contract", null) } ?: TradingContract.BTC,
-        interval = when (val saved = display.getString("interval", null)) {
-            TradingInterval.MONTH1.apiValue -> TradingInterval.W1
-            else -> MainChartIntervals.firstOrNull { it.apiValue == saved } ?: TradingInterval.M15
-        },
-        onlyCurrentPosition = display.getBoolean(OnlyCurrentPositionPreference, false),
+        interval = display.getString("interval", null)?.let { saved ->
+            MainChartIntervals.firstOrNull { it.apiValue == saved }
+        } ?: TradingInterval.H1,
+        fillScope = display.getString(FillScopePreference, null)?.let { saved ->
+            TradingFillScope.entries.firstOrNull { it.name == saved }
+        } ?: if (display.getBoolean(LegacyOnlyCurrentPositionPreference, false)) TradingFillScope.CURRENT else TradingFillScope.ALL,
     ))
     val state = mutable.asStateFlow()
     private val contractChoices = MutableStateFlow(TradingContract.defaults.map { TradingWatchlistEntry(it) })
     val watchlist = contractChoices.asStateFlow()
     private val mutableQuotes = MutableStateFlow<Map<String, MarketQuote>>(emptyMap())
     val contractQuotes = mutableQuotes.asStateFlow()
-    val connectionConfiguration = repository.connectionConfigured
+    val connectionConfiguration = repository.accountConfiguration
         .map { Result.success(it) }
         .catch { emit(Result.failure(it)) }
     private var visible = false
@@ -332,6 +360,7 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
         if (visible == isVisible) return
         visible = isVisible
         if (isVisible) {
+            runCatching { TradingExchangeRateWorker.schedule(getApplication<Application>()) }
             observeChartContext()
             pushStatusJob = monitorPushStatus()
             observeWatchedContracts()
@@ -437,8 +466,10 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
                 trend = it.trend,
                 note = it.note,
                 connected = it.connected,
+                accountKind = it.accountKind,
+                stopProtection = if (visible) it.stopProtection else TradingStopProtection.CHECKING,
                 openPositionSymbols = it.openPositionSymbols,
-                onlyCurrentPosition = it.onlyCurrentPosition,
+                fillScope = it.fillScope,
             )
         }
     }
@@ -516,10 +547,10 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
-    fun toggleFillScope() {
-        val onlyCurrentPosition = !state.value.onlyCurrentPosition
-        display.edit { putBoolean(OnlyCurrentPositionPreference, onlyCurrentPosition) }
-        update { it.copy(onlyCurrentPosition = onlyCurrentPosition) }
+    fun cycleFillScope() {
+        val scope = state.value.fillScope.next()
+        display.edit { putString(FillScopePreference, scope.name) }
+        update { it.copy(fillScope = scope) }
     }
 
     fun saveChartBarSpace(value: Float) {
@@ -635,9 +666,16 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
         accountJob = viewModelScope.launch {
             try {
                 previous?.join()
-                val connected = repository.connected()
+                val kind = repository.accountConfiguration.first().active
+                val connected = kind != null
                 updateContract(contract) {
-                    it.copy(connected = connected, openPositionSymbols = if (connected) it.openPositionSymbols else emptySet())
+                    it.copy(
+                        connected = connected,
+                        accountKind = kind,
+                        openPositionSymbols = if (connected) it.openPositionSymbols else emptySet(),
+                        binanceExitLevels = it.binanceExitLevels.takeIf { connected },
+                        stopProtection = if (connected) it.stopProtection else TradingStopProtection.CLEAR,
+                    )
                 }
                 if (!connected) return@launch
                 while (isActive) {
@@ -646,7 +684,9 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
                 }
             } catch (error: Exception) {
                 val problem = error.tradingProblem()
-                updateContract(contract) { it.copy(positionsProblem = problem) }
+                updateContract(contract) {
+                    it.copy(positionsProblem = problem, stopProtection = TradingStopProtection.UNVERIFIED)
+                }
             }
         }
     }
@@ -656,7 +696,17 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
             contract,
             onPosition = { positions -> updateContract(contract) { it.copy(positions = positions, positionsProblem = null) } },
             onPositionError = { problem -> updateContract(contract) { it.copy(positionsProblem = problem) } },
-            onOpenPositionSymbols = { symbols -> updateContract(contract) { it.copy(openPositionSymbols = symbols) } },
+            onOpenPositionSymbols = { symbols ->
+                updateContract(contract) {
+                    val protection = if (it.stopProtection == TradingStopProtection.CLEAR &&
+                        !it.openPositionSymbols.containsAll(symbols)
+                    ) TradingStopProtection.CHECKING else it.stopProtection
+                    it.copy(openPositionSymbols = symbols, stopProtection = protection)
+                }
+            },
+            onExitLevels = { levels -> updateContract(contract) { it.copy(binanceExitLevels = levels) } },
+            onStopProtection = { protection -> updateContract(contract) { it.copy(stopProtection = protection) } },
+            onPendingOrders = { orders -> updateContract(contract) { it.copy(pendingOrders = orders) } },
         )
         null
     } catch (error: Exception) {
@@ -667,22 +717,31 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
         problem
     }
 
-    fun connect(key: String, secret: String, complete: (TradingProblem?) -> Unit) {
+    fun connect(kind: TradingAccountKind, key: String, secret: String, complete: (TradingProblem?) -> Unit) =
+        changeAccount(complete) {
+            val contract = state.value.contract
+            val snapshot = repository.connect(key, secret, contract, kind)
+            applyAccount(kind, snapshot, contract)
+        }
+
+    fun selectAccount(kind: TradingAccountKind, complete: (TradingProblem?) -> Unit) = changeAccount(complete) {
+        val contract = state.value.contract
+        applyAccount(kind, repository.selectAccount(kind, contract), contract)
+    }
+
+    fun disconnect(kind: TradingAccountKind, complete: (TradingProblem?) -> Unit) = changeAccount(complete) {
+        if (repository.disconnect(kind)) applyAccount(null, null, state.value.contract)
+    }
+
+    private fun changeAccount(complete: (TradingProblem?) -> Unit, operation: suspend () -> Unit) {
         if (connectionJob?.isActive == true) return
         connectionJob = viewModelScope.launch {
             accountJob?.cancelAndJoin()
             val problem = try {
-                val contract = state.value.contract
-                val snapshot = repository.connect(key, secret, contract)
-                update {
-                    it.copy(
-                        connected = true,
-                        positions = snapshot.positions.takeIf { _ -> visible && it.contract == contract },
-                        openPositionSymbols = snapshot.openSymbols,
-                        positionsProblem = null,
-                    )
-                }
+                positionReasonWrites.withLock { operation() }
                 null
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 error.tradingProblem()
             }
@@ -692,21 +751,32 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
-    fun disconnect(complete: (TradingProblem?) -> Unit) {
-        if (connectionJob?.isActive == true) return
-        connectionJob = viewModelScope.launch {
-            accountJob?.cancelAndJoin()
-            val problem = try {
-                repository.disconnect()
-                update { it.copy(connected = false, positions = null, openPositionSymbols = emptySet(), positionsProblem = null) }
-                null
-            } catch (error: Exception) {
-                error.tradingProblem()
-            }
-            connectionJob = null
-            if (problem != null) startAccount()
-            complete(problem)
+    private suspend fun applyAccount(
+        kind: TradingAccountKind?,
+        snapshot: TradingPositionSnapshot<TradingPositionDetails>?,
+        contract: TradingContract,
+    ) {
+        localJob?.cancelAndJoin()
+        historyLimit.value = POSITION_HISTORY_PAGE
+        val openSymbols = snapshot?.openSymbols.orEmpty()
+        update {
+            it.copy(
+                connected = kind != null,
+                accountKind = kind,
+                stopProtection = if (openSymbols.isEmpty()) TradingStopProtection.CLEAR else TradingStopProtection.CHECKING,
+                positions = snapshot?.positions?.takeIf { _ -> visible && it.contract == contract },
+                openPositionSymbols = openSymbols,
+                binanceExitLevels = null,
+                pendingOrders = emptyList(),
+                positionsProblem = null,
+                positionPlans = emptyMap(),
+                fills = emptyList(),
+                closedPositions = emptyList(),
+                historySummary = null,
+                hasMoreClosedPositions = false,
+            )
         }
+        if (visible) observeContract()
     }
 
     suspend fun savePositionPlan(key: TradingPositionKey, stopLoss: String, takeProfit: String): Boolean = save {
@@ -759,6 +829,19 @@ internal class TradingViewModel(application: Application) : AndroidViewModel(app
 
     suspend fun saveReason(fill: TradingFill, reason: String): Boolean =
         save { repository.saveReason(fill, reason) }
+
+    suspend fun clearTradingHistory(): Boolean = positionReasonWrites.withLock {
+        save {
+            repository.clearTradingHistory()
+            historyLimit.value = POSITION_HISTORY_PAGE
+            update {
+                it.copy(
+                    fills = emptyList(), closedPositions = emptyList(), historySummary = null,
+                    hasMoreClosedPositions = false, positionPlans = emptyMap(),
+                )
+            }
+        }
+    }
 
     fun addLine(contract: TradingContract, tool: DrawingTool, points: List<TradingPoint>) {
         viewModelScope.launch { save { repository.addLine(contract, tool, points) } }

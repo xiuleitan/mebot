@@ -5,7 +5,17 @@ const chartElement = document.getElementById('chart');
 const crosshairPrice = document.getElementById('crosshair-price');
 const crosshairDelta = document.getElementById('crosshair-delta');
 const crosshairValue = document.getElementById('crosshair-value');
-const chart = library.init(chartElement, { locale: 'zh-CN', styles: 'dark' });
+const volumeFormatter = new Intl.NumberFormat('zh-CN', { maximumSignificantDigits: 4 });
+const chart = library.init(chartElement, {
+  locale: 'zh-CN',
+  styles: 'dark',
+  formatter: {
+    formatBigNumber(value) {
+      const volume = Number(value);
+      return Number.isFinite(volume) ? volumeFormatter.format(volume / 10_000) + '万' : String(value);
+    }
+  }
+});
 chart.setStyles({ grid: { show: false }, candle: { tooltip: { showRule: 'none' } } });
 const store = chart.getChartStore();
 const candlePane = 'candle_pane';
@@ -13,7 +23,7 @@ const timeAxisPane = 'x_axis_pane';
 const fillsGroup = 'trading-fills';
 const orderLabelPrefix = 'order:';
 const linesGroup = 'trading-lines';
-const stopLossId = 'position-stop-losses';
+const positionLevelsId = 'position-exit-levels';
 const draftId = 'trading-draft';
 const horizontalLine = 'horizontalStraightLine';
 const lineHitRadius = 9;
@@ -41,7 +51,7 @@ let subscription = null;
 let fills = [];
 let fillQuantityLabels = {};
 let lines = [];
-let stopLosses = [];
+let positionLevels = [];
 let tool = null;
 let pendingHistory = null;
 let nextRequest = 1;
@@ -195,7 +205,7 @@ library.registerOverlay({
 });
 
 library.registerOverlay({
-  name: 'mebotStopLosses',
+  name: 'mebotPositionLevels',
   totalStep: 2,
   needDefaultPointFigure: false,
   createPointFigures: ({ coordinates, overlay, bounding, yAxis }) => {
@@ -208,25 +218,36 @@ library.registerOverlay({
     const labelX = bounding.width - (yAxis?.getBounding().width ?? 0) - 4;
     const format = chart.getChartStore().getThousandsSeparator();
     const figures = [];
+    const orderStyle = { color: up, backgroundColor: '#193B33' };
+    const levelStyles = {
+      STOP_LOSS: { ...orderStyle, label: '止损' },
+      PLAN_STOP_LOSS: { label: '计划止损', color: down, backgroundColor: '#432631' },
+      TAKE_PROFIT: { ...orderStyle, label: '止盈' },
+      BUY_ORDER: { ...orderStyle, label: '挂买' },
+      SELL_ORDER: { ...orderStyle, label: '挂卖' },
+      TRAILING_STOP: { ...orderStyle, label: '追踪激活' }
+    };
+    const hasBothSides = new Set(levels.map(({ side }) => side).filter(Boolean)).size > 1;
     let lastLabelY = -Infinity;
-    for (const [index, { y, price, side }] of levels.entries()) {
+    for (const [index, { y, price, side, kind }] of levels.entries()) {
+      const { label, color, backgroundColor } = levelStyles[kind];
       if (y >= 0 && y <= bounding.height) {
         figures.push({
           type: 'line', ignoreEvent: true,
           attrs: { coordinates: [{ x: 0, y }, { x: bounding.width, y }] },
-          styles: { color: down, size: 1, style: 'dashed', dashedValue: [5, 4] }
+          styles: { color, size: 1, style: 'dashed', dashedValue: [5, 4] }
         });
       }
       const labelY = Math.min(bottom - (levels.length - index - 1) * gap, Math.max(top, y, lastLabelY + gap));
       lastLabelY = labelY;
-      const prefix = levels.length === 1 ? '止损' : side === 'LONG' ? '多仓止损' : '空仓止损';
+      const sideLabel = hasBothSides && side ? (side === 'LONG' ? '多仓' : '空仓') : '';
       const arrow = y < 0 ? ' ↑' : y > bounding.height ? ' ↓' : '';
       figures.push({
         type: 'text', ignoreEvent: true,
-        attrs: { x: labelX, y: labelY, text: prefix + ' ' + format.format(price) + arrow, align: 'right', baseline: 'middle' },
+        attrs: { x: labelX, y: labelY, text: sideLabel + label + ' ' + format.format(price) + arrow, align: 'right', baseline: 'middle' },
         styles: {
-          color: down, size, weight: 600, backgroundColor: '#432631',
-          style: 'stroke_fill', borderColor: down, borderSize: 1, borderStyle: 'solid',
+          color, size, weight: 600, backgroundColor,
+          style: 'stroke_fill', borderColor: color, borderSize: 1, borderStyle: 'solid',
           paddingLeft: 4, paddingRight: 4, paddingTop: 2, paddingBottom: 2, borderRadius: 3
         }
       });
@@ -254,7 +275,25 @@ chart.setDataLoader({
 });
 chart.createIndicator({ id: 'trade-averages', name: 'MA', paneId: candlePane, calcParams: [7, 25, 99] });
 const volumePane = 'trade-volume-pane';
-chart.createIndicator({ id: 'trade-volume', name: 'VOL', paneId: volumePane, calcParams: [] });
+chart.createIndicator({
+  id: 'trade-volume', name: 'VOL', paneId: volumePane, calcParams: [],
+  draw: ({ ctx, chart, bounding, yAxis }) => {
+    const ticks = yAxis.getTicks();
+    if (ticks.length === 0 || chart.getDataList().length === 0) return false;
+    const right = Math.max(0, bounding.width - yAxis.getBounding().width);
+    ctx.strokeStyle = chart.getStyles().yAxis.tickText.color;
+    ctx.globalAlpha *= 0.4;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    for (const { coord } of ticks) {
+      ctx.moveTo(0, coord);
+      ctx.lineTo(right, coord);
+    }
+    ctx.stroke();
+    return false; // Keep drawing the default volume bars.
+  }
+});
 chart.setBarSpace(6);
 chart.setOffsetRightDistance(36);
 chart.overrideYAxis({ paneId: candlePane, id: priceAxis.id, inside: true, createRange: easePriceRange });
@@ -608,7 +647,7 @@ function scheduleTimeBands() {
 
 function paintFills() {
   chart.removeOverlay({ groupId: fillsGroup });
-  if (!period) return;
+  if (!period || fills.length === 0) return;
   const availableBars = new Set(chart.getDataList().map(bar => bar.timestamp));
   const groups = new Map();
   for (const fill of fills) {
@@ -702,19 +741,19 @@ function paintSavedLines() {
   }
 }
 
-function paintStopLosses() {
+function paintPositionLevels() {
   const timestamp = chart.getDataList()[0]?.timestamp;
-  if (timestamp === undefined || stopLosses.length === 0) {
-    chart.removeOverlay({ id: stopLossId });
+  if (timestamp === undefined || positionLevels.length === 0) {
+    chart.removeOverlay({ id: positionLevelsId });
     return;
   }
-  const points = stopLosses.map(({ price }) => ({ timestamp, value: Number(price) }));
-  if (chart.getOverlays({ id: stopLossId }).length > 0) {
-    chart.overrideOverlay({ id: stopLossId, points, extendData: stopLosses });
+  const points = positionLevels.map(({ price }) => ({ timestamp, value: Number(price) }));
+  if (chart.getOverlays({ id: positionLevelsId }).length > 0) {
+    chart.overrideOverlay({ id: positionLevelsId, points, extendData: positionLevels });
   } else {
     chart.createOverlay({
-      name: 'mebotStopLosses', id: stopLossId, paneId: candlePane, lock: true, fixedZLevel: true, zLevel: 1,
-      points, extendData: stopLosses
+      name: 'mebotPositionLevels', id: positionLevelsId, paneId: candlePane, lock: true, fixedZLevel: true, zLevel: 1,
+      points, extendData: positionLevels
     });
   }
 }
@@ -928,6 +967,18 @@ function scheduleCrosshairRefresh() {
 window.tradeChart = {
   update(payload) {
     if (Object.hasOwn(payload, 'scrollPageVertically')) scrollPageVertically = payload.scrollPageVertically;
+    if (typeof payload.priceAxisInverted === 'boolean' && payload.priceAxisInverted !== priceAxis.reverse) {
+      cancelLineDrag();
+      priceDrag = null;
+      const manualRange = priceAxis.getAutoCalcTickFlag() ? null : priceAxis.getRange();
+      chart.overrideYAxis({ paneId: candlePane, id: priceAxis.id, reverse: payload.priceAxisInverted });
+      // Overriding the axis re-enables autoscale.
+      if (manualRange) priceAxis.setRange(manualRange);
+      const { x, y, paneId } = store.getCrosshair();
+      if (paneId === candlePane && Number.isFinite(y)) {
+        chart.executeAction('onCrosshairChange', { x, y: priceAxis.getBounding().height - y, paneId });
+      }
+    }
     if (Object.hasOwn(payload, 'customCrosshair') && customCrosshair !== payload.customCrosshair) {
       customCrosshair = payload.customCrosshair;
       if (!customCrosshair) refreshCrosshair();
@@ -949,7 +1000,7 @@ window.tradeChart = {
     if (payload.fills) fills = payload.fills;
     if (payload.fillQuantityLabels) fillQuantityLabels = payload.fillQuantityLabels;
     if (payload.lines) lines = payload.lines;
-    if (payload.stopLosses) stopLosses = payload.stopLosses;
+    if (payload.positionLevels) positionLevels = payload.positionLevels;
     if (Number.isFinite(payload.initialBarSpace)) {
       chart.setBarSpace(payload.initialBarSpace);
       saveBarSpaceEnabled = true;
@@ -998,7 +1049,7 @@ window.tradeChart = {
       if (symbolChanged) {
         pendingLineMove = null;
         lines = payload.lines ?? [];
-        stopLosses = payload.stopLosses ?? [];
+        positionLevels = payload.positionLevels ?? [];
         symbol = window.symbol;
         chart.setSymbol({ ticker: symbol, pricePrecision: window.pricePrecision, volumePrecision: 3 });
       }
@@ -1022,7 +1073,7 @@ window.tradeChart = {
     }
     if (payload.window || payload.fills || payload.fillQuantityLabels || payload.palette || newBar) paintFills();
     if (payload.window || payload.lines || newBar) paintSavedLines();
-    if (payload.window || payload.stopLosses || newBar) paintStopLosses();
+    if (payload.window || payload.positionLevels || newBar) paintPositionLevels();
     if (payload.window || payload.palette || payload.timezone || newBar) scheduleTimeBands();
     if (Object.hasOwn(payload, 'tool')) chooseTool(payload.tool);
     if (Number.isFinite(payload.focusTime)) {
@@ -1046,7 +1097,7 @@ window.tradeChart = {
     callback(bars, { forward: hasEarlier, backward: hasLater });
     paintFills();
     paintSavedLines();
-    paintStopLosses();
+    paintPositionLevels();
     scheduleTimeBands();
     scheduleCrosshairRefresh();
   }

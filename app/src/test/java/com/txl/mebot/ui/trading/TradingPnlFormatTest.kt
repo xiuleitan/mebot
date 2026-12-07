@@ -1,9 +1,19 @@
 package com.txl.mebot.ui.trading
 
+import com.txl.mebot.data.trading.TradingYuanRate
+import java.time.Instant
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class TradingPnlFormatTest {
+    @Test
+    fun convertsUsdtToYuanBeforeRoundingAndKeepsTheOriginalUnitWithoutARate() {
+        val rate = TradingYuanRate("7.2".toBigDecimal(), Instant.EPOCH)
+        assertEquals("+14.40 元", formatTradingMoney("2".toBigDecimal(), rate, showPositiveSign = true))
+        assertEquals("-8.89 元", formatTradingMoney("-1.2345".toBigDecimal(), rate))
+        assertEquals("+2.00 USDT", formatTradingMoney("2".toBigDecimal(), null, showPositiveSign = true))
+    }
+
     @Test
     fun cardAndHistoryAmountsShowExactlyTwoDecimalPlaces() {
         assertEquals("5.00", formatTradingPnl("5".toBigDecimal()))

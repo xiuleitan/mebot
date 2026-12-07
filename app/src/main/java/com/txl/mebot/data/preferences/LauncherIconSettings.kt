@@ -20,6 +20,7 @@ enum class LauncherIcon(
     Pink(R.string.launcher_icon_pink, R.mipmap.ic_launcher_pink, ".PinkLauncher"),
     Classic(R.string.launcher_icon_classic, R.mipmap.ic_launcher, ".ClassicLauncher"),
     LuckyCat(R.string.launcher_icon_lucky_cat, R.mipmap.ic_launcher_lucky_cat, ".LuckyCatLauncher"),
+    MorningLight(R.string.launcher_icon_morning_light, R.mipmap.ic_launcher_morning_light, ".MorningLightLauncher"),
 }
 
 internal class LauncherIconSettings(context: Context) {

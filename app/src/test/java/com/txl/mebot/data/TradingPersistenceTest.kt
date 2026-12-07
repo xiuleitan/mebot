@@ -23,6 +23,7 @@ import com.txl.mebot.data.media.LocalMediaStore
 import com.txl.mebot.data.trading.BinanceTradingApi
 import com.txl.mebot.data.trading.CANDLE_PAGE
 import com.txl.mebot.data.trading.POSITION_HISTORY_PAGE
+import com.txl.mebot.data.trading.TradingAccountKind
 import com.txl.mebot.data.trading.TradingContract
 import com.txl.mebot.data.trading.TradingException
 import com.txl.mebot.data.trading.TradingHistorySummary
@@ -262,19 +263,20 @@ class TradingPersistenceTest {
         )
         val first = MebotDatabase.create(context)
         try {
-            val dao = first.trading()
-            assertFalse(dao.observeConnectionConfigured().first())
-            dao.saveConnection(saved)
+            val repository = TradingRepository(first, AndroidKeystoreCredentialCipher())
+            assertNull(repository.accountConfiguration.first().active)
+            first.trading().saveConnection(saved)
         } finally {
             first.close()
         }
 
         val reopened = MebotDatabase.create(context)
         try {
+            val repository = TradingRepository(reopened, AndroidKeystoreCredentialCipher())
             val dao = reopened.trading()
-            assertTrue(dao.observeConnectionConfigured().first())
+            assertEquals(TradingAccountKind.PERSONAL, repository.accountConfiguration.first().active)
             dao.saveConnection(saved.copy(ciphertext = null, iv = null))
-            assertFalse(dao.observeConnectionConfigured().first())
+            assertNull(repository.accountConfiguration.first().active)
         } finally {
             reopened.close()
         }
@@ -374,7 +376,7 @@ class TradingPersistenceTest {
             assertEquals("BEARISH", dao.trendAt("BTCUSDT", Long.MAX_VALUE))
             dao.saveConnection(TradingConnection(scope = opening.scope, ciphertext = byteArrayOf(1), iv = byteArrayOf(2)))
             repository.savePositionPlan(opening, "59,000", "62,000")
-            assertEquals(mapOf(opening to TradingPositionPlan("59000", "62000")), repository.positionPlans(TradingContract.BTC).first())
+            assertEquals(TradingPositionPlan("59000", "62000"), repository.positionPlans(TradingContract.BTC).first()[opening])
             assertNull(repository.positionPlans(TradingContract.BTC).first()[later])
         } finally {
             first.close()

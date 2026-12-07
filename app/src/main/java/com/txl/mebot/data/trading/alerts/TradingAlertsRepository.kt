@@ -8,11 +8,11 @@ import com.txl.mebot.data.local.TradingPriceAlertEvent
 import com.txl.mebot.data.models.CredentialCipher
 import com.txl.mebot.data.models.EncryptedCredential
 import com.txl.mebot.data.trading.PositionAlertChoice
+import com.txl.mebot.data.trading.TradingOrderFill
 import com.txl.mebot.data.trading.TradingPositionDetails
 import com.txl.mebot.data.trading.alertTarget
 import com.txl.mebot.data.trading.normalizeUsdtSymbol
 import com.txl.mebot.data.trading.news.TradingNewsBatch
-import com.txl.mebot.data.trading.news.tradingNewsDay
 import com.txl.mebot.data.trading.parsePositionPlanPrice
 import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
@@ -268,12 +268,19 @@ internal class TradingAlertsRepository(
         if (event.kind == TradingAlertKind.TARGET.value) {
             dao.markTriggered(event.deviceId, event.instanceId, event.ruleId, event.symbol)
         }
-        val notice = event.notification(rule, message, target)
-        val day = tradingNewsDay(now())
-        val news = database.tradingNews()
-        news.deleteExpiredPriceAlerts(day.start)
-        if (event.triggeredAt in day) news.save(listOf(event.newsRecord(notice, unread = true)))
-        notice
+        event.notification(rule, message, target).also { database.savePriceAlertNews(event, it, now()) }
+    }
+
+    suspend fun claimOrderFill(scope: String, fill: TradingOrderFill): TradingAlertNotice? = database.withTransaction {
+        val connection = database.trading().connection()
+        if (connection?.scope != scope || connection.ciphertext == null) return@withTransaction null
+        val event = TradingPriceAlertEvent(
+            deviceId = "$BinanceOrderAlertDevicePrefix$scope", instanceId = "fills-${fill.symbol}",
+            eventId = fill.orderId, ruleId = fill.orderId.toString(), kind = BinanceOrderFillKind,
+            symbol = fill.symbol, markPrice = fill.price, triggeredAt = fill.filledAt,
+        )
+        if (dao.recordEvent(event) == -1L) return@withTransaction null
+        event.notification(null, null, null).also { database.savePriceAlertNews(event, it, now()) }
     }
 
     private suspend fun register(row: TradingAlertConnection): ConnectedProbe {
@@ -375,11 +382,11 @@ internal val TradingPriceAlert.positionAlertChoice: PositionAlertChoice?
     }
 
 internal val TradingPriceAlert.canCancel: Boolean
-    get() = status == "active" || status == "cancelling" || (status == "pending" &&
-        (requestId.startsWith("position-") || isOpeningOpportunity || kind == TradingAlertKind.LADDER.value))
+    get() = kind != ProfitStopAlertKind && (status == "active" || status == "cancelling" || (status == "pending" &&
+        (requestId.startsWith("position-") || isOpeningOpportunity || kind == TradingAlertKind.LADDER.value)))
 
 internal val TradingPriceAlert.canRetry: Boolean
-    get() = status == "pending" && kind != TradingAlertKind.LADDER.value
+    get() = status == "pending" && kind != TradingAlertKind.LADDER.value && kind != ProfitStopAlertKind
 
 private fun TradingPositionDetails.alertRequestPrefix(): String {
     // Scope the local request key by account, contract and hedge side. The opening time

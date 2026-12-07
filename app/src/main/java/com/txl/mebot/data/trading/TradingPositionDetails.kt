@@ -6,6 +6,17 @@ import java.math.RoundingMode
 
 internal data class TradingPositionKey(val scope: String, val positionKey: String, val symbol: String = BTC_CONTRACT)
 
+internal const val InitialPlannedStopSuffix = ":initial-planned-stop"
+
+internal fun TradingPositionKey.initialBinanceStopKey(): TradingPositionKey =
+    copy(positionKey = "$positionKey:initial-binance-stop")
+
+internal fun TradingPositionKey.initialPlannedStopKey(): TradingPositionKey =
+    copy(positionKey = positionKey + InitialPlannedStopSuffix)
+
+internal fun initialStopPlanKeys(key: TradingPositionKey, snapshot: TradingPositionKey): List<TradingPositionKey> =
+    listOf(key.initialBinanceStopKey(), key.initialPlannedStopKey(), snapshot.initialPlannedStopKey(), key, snapshot)
+
 internal const val POSITION_REASON_LIMIT = 1_000
 
 internal data class TradingPositionReasons(val opening: String? = null, val closing: String? = null)
@@ -15,6 +26,16 @@ internal data class TradingPositionPlan(
     val takeProfit: String? = null,
     val reasons: TradingPositionReasons = TradingPositionReasons(),
 )
+
+internal enum class TradingExitKind { STOP_LOSS, TAKE_PROFIT }
+
+internal data class TradingExitLevel(val kind: TradingExitKind, val price: String)
+
+internal enum class TradingStopProtection {
+    CHECKING, CLEAR, MISSING_STOP, MOVE_STOP_REQUIRED, UNVERIFIED;
+
+    val masksMarket: Boolean get() = this != CLEAR
+}
 
 internal data class TradingPositionDetails(
     val position: TradingPosition,
@@ -26,7 +47,7 @@ internal data class TradingPositionDetails(
 
 internal data class TradingPositionMetrics(
     val entryValue: BigDecimal,
-    val floatingPnl: BigDecimal,
+    val returnPercent: BigDecimal?,
     val riskMultiple: BigDecimal?,
 )
 
@@ -35,6 +56,16 @@ internal enum class PositionAlertChoice(val multiple: Int?) {
 }
 
 internal data class PositionAlertTarget(val price: String, val direction: String)
+
+internal fun TradingPosition.moveStopAlertTarget(initialStopLoss: String?): PositionAlertTarget? {
+    val entry = parsePositionPlanPrice(entryPrice) ?: return null
+    val stop = initialStopLoss?.let(::parsePositionPlanPrice) ?: return null
+    val distance = priceRisk(entry, stop)?.times(BigDecimal("0.8")) ?: return null
+    val isLong = side == "LONG"
+    val target = if (isLong) entry + distance else entry - distance
+    if (target.signum() <= 0) return null
+    return PositionAlertTarget(target.stripTrailingZeros().toPlainString(), if (isLong) "up" else "down")
+}
 
 internal fun TradingPosition.alertTarget(stopLoss: BigDecimal?, choice: PositionAlertChoice): PositionAlertTarget? {
     val stop = stopLoss?.takeIf { it.signum() > 0 } ?: return null
@@ -98,7 +129,7 @@ internal fun fillsForCurrentPositions(
 
 internal fun tradingPositionMetrics(
     position: TradingPosition,
-    plan: TradingPositionPlan,
+    initialStopLoss: String?,
     liveMarkPrice: BigDecimal?,
 ): TradingPositionMetrics {
     val quantity = position.quantity.toBigDecimal()
@@ -110,8 +141,11 @@ internal fun tradingPositionMetrics(
     } else {
         position.unrealizedPnl.toBigDecimal()
     }
-    val risk = plan.stopLoss?.toBigDecimal()?.let { priceRisk(entry, it) }?.times(quantity)
+    val returnPercent = entryValue.takeIf { it.signum() > 0 }
+        ?.let { floatingPnl.movePointRight(2).divide(it, 1, RoundingMode.HALF_UP) }
+    val stop = initialStopLoss?.let(::parsePositionPlanPrice)
+    val risk = stop?.let { priceRisk(entry, it) }?.times(quantity)
     val multiple = risk?.takeIf { it.signum() > 0 }
         ?.let { floatingPnl.divide(it, 2, RoundingMode.HALF_UP) }
-    return TradingPositionMetrics(entryValue, floatingPnl, multiple)
+    return TradingPositionMetrics(entryValue, returnPercent, multiple)
 }

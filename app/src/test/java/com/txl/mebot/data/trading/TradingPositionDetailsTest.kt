@@ -34,22 +34,45 @@ class TradingPositionDetailsTest {
     @Test
     fun entryValueAndRiskMultipleUseThePositionQuantityAndLiveMarkPrice() {
         val position = position("LONG", "0.25", 3)
-        val metrics = tradingPositionMetrics(position, TradingPositionPlan(stopLoss = "59000"), "60500".toBigDecimal())
+        val metrics = tradingPositionMetrics(position, "59000", "60500".toBigDecimal())
         assertEquals(0, metrics.entryValue.compareTo("15000".toBigDecimal()))
-        assertEquals(0, metrics.floatingPnl.compareTo("125".toBigDecimal()))
+        assertEquals("0.8", metrics.returnPercent?.toPlainString())
         assertEquals("0.50", metrics.riskMultiple?.toPlainString())
 
-        val short = tradingPositionMetrics(position.copy(side = "SHORT"), TradingPositionPlan(stopLoss = "61000"), "59500".toBigDecimal())
+        val short = tradingPositionMetrics(position.copy(side = "SHORT"), "61000", "59500".toBigDecimal())
         assertEquals("0.50", short.riskMultiple?.toPlainString())
-        val loss = tradingPositionMetrics(position, TradingPositionPlan(stopLoss = "59000"), "59500".toBigDecimal())
+        val loss = tradingPositionMetrics(position, "59000", "59500".toBigDecimal())
         assertEquals("-0.50", loss.riskMultiple?.toPlainString())
+    }
+
+    @Test
+    fun returnPercentFollowsThePriceMoveInEachPositionDirection() {
+        val long = position("LONG", "0.25", 3)
+        val short = long.copy(side = "SHORT", quantity = "2")
+        val higher = "61200".toBigDecimal()
+        val lower = "58800".toBigDecimal()
+
+        assertEquals("2.0", tradingPositionMetrics(long, null, higher).returnPercent?.toPlainString())
+        assertEquals("-2.0", tradingPositionMetrics(long, null, lower).returnPercent?.toPlainString())
+        assertEquals("-2.0", tradingPositionMetrics(short, null, higher).returnPercent?.toPlainString())
+        assertEquals("2.0", tradingPositionMetrics(short, null, lower).returnPercent?.toPlainString())
+        assertEquals("0.0", tradingPositionMetrics(long, null, "59990".toBigDecimal()).returnPercent?.toPlainString())
+        assertNull(tradingPositionMetrics(long.copy(entryPrice = "0"), null, higher).returnPercent)
+    }
+
+    @Test
+    fun unrealizedExchangePnlUsesTheInitialStopWhileTheLiveMarkPriceLoads() {
+        val short = position("SHORT", "0.2", 3).copy(unrealizedPnl = "-9")
+        val metrics = tradingPositionMetrics(short, "60600", null)
+        assertEquals("-0.08", metrics.riskMultiple?.toPlainString())
+        assertEquals("-0.1", metrics.returnPercent?.toPlainString())
     }
 
     @Test
     fun missingAndBreakevenStopsHaveNoRatioAndInvalidPricesAreRejected() {
         val position = position("LONG", "0.25", 3)
-        assertNull(tradingPositionMetrics(position, TradingPositionPlan(), null).riskMultiple)
-        assertNull(tradingPositionMetrics(position, TradingPositionPlan(stopLoss = "60000"), null).riskMultiple)
+        assertNull(tradingPositionMetrics(position, null, null).riskMultiple)
+        assertNull(tradingPositionMetrics(position, "60000", null).riskMultiple)
         assertEquals("59600.50", parsePositionPlanPrice("59,600.50")?.toPlainString())
         for (invalid in listOf("0", "-5", "1e99", "59,6")) assertNull(parsePositionPlanPrice(invalid))
     }

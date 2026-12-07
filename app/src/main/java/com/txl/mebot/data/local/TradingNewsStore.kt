@@ -8,14 +8,19 @@ import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import com.txl.mebot.data.trading.alerts.BinanceOrderAlertDevicePrefix
 import com.txl.mebot.data.trading.alerts.LegacyPriceAlertDetailSeparator
+import com.txl.mebot.data.trading.alerts.ProfitStopAlertOwnerPrefix
 import com.txl.mebot.data.trading.news.TradingPriceAlertNewsChannel
 import com.txl.mebot.data.trading.news.TradingPriceAlertNewsOwnerPrefix
 import kotlinx.coroutines.flow.Flow
 
 private const val ActiveDevice = "(SELECT deviceId FROM trading_alert_connection WHERE id = 1)"
-private const val ActiveDeviceNews = "deviceId IN ($ActiveDevice, '$TradingPriceAlertNewsOwnerPrefix' || $ActiveDevice)"
-private const val NewsForDevice = "deviceId IN (:deviceId, '$TradingPriceAlertNewsOwnerPrefix' || :deviceId)"
+private const val ActiveTradingScope = "(SELECT scope FROM trading_connection WHERE id = 1 AND ciphertext IS NOT NULL)"
+private const val ActiveOrderDevice = "('$BinanceOrderAlertDevicePrefix' || $ActiveTradingScope)"
+private const val ActiveProfitDevice = "('$ProfitStopAlertOwnerPrefix' || $ActiveTradingScope)"
+private const val ActiveAlertDevices = "$ActiveDevice, $ActiveOrderDevice, $ActiveProfitDevice"
+private const val ActiveDeviceNews = "deviceId IN ($ActiveDevice, '$TradingPriceAlertNewsOwnerPrefix' || $ActiveDevice, '$TradingPriceAlertNewsOwnerPrefix' || $ActiveOrderDevice, '$TradingPriceAlertNewsOwnerPrefix' || $ActiveProfitDevice)"
 private const val CurrentNews = "(channel != '$TradingPriceAlertNewsChannel' OR (publishedAt >= :dayStart AND publishedAt < :dayEnd))"
 
 @Entity(
@@ -58,9 +63,20 @@ internal interface TradingNewsDao {
     fun observeLatest(channel: String, dayStart: Long, dayEnd: Long): Flow<TradingNewsRecord?>
 
     @Query("""
+        SELECT publishedAt AS messageAt FROM trading_news
+        WHERE $ActiveDeviceNews AND publishedAt > :after
+        UNION
+        SELECT triggeredAt AS messageAt FROM trading_price_alert_events
+        WHERE deviceId IN ($ActiveAlertDevices) AND triggeredAt > :after
+        ORDER BY messageAt
+    """)
+    fun observeMessageTimes(after: Long): Flow<List<Long>>
+
+    @Query("""
         SELECT news.*, CASE WHEN news.channel = '$TradingPriceAlertNewsChannel' THEN (
             SELECT event.symbol FROM trading_price_alert_events AS event
-            WHERE event.deviceId = $ActiveDevice
+            WHERE event.deviceId IN ($ActiveAlertDevices)
+            AND news.deviceId IN (event.deviceId, '$TradingPriceAlertNewsOwnerPrefix' || event.deviceId)
             AND event.instanceId = substr(news.newsId, 1, instr(news.newsId, ':') - 1)
             AND event.eventId = CAST(substr(news.newsId, instr(news.newsId, ':') + 1) AS INTEGER)
         ) END AS alertSymbol
@@ -84,10 +100,10 @@ internal interface TradingNewsDao {
     fun observeHasUnread(limit: Int, dayStart: Long, dayEnd: Long): Flow<Boolean>
 
     @Query("""
-        SELECT * FROM trading_news WHERE $NewsForDevice AND $CurrentNews
+        SELECT * FROM trading_news WHERE $ActiveDeviceNews AND $CurrentNews
         ORDER BY publishedAt DESC, channel, newsId DESC LIMIT :limit
     """)
-    suspend fun historyForDevice(deviceId: String, limit: Int, dayStart: Long, dayEnd: Long): List<TradingNewsRecord>
+    suspend fun activeHistory(limit: Int, dayStart: Long, dayEnd: Long): List<TradingNewsRecord>
 
     @Query("DELETE FROM trading_news WHERE channel = '$TradingPriceAlertNewsChannel' AND publishedAt < :dayStart")
     suspend fun deleteExpiredPriceAlerts(dayStart: Long)
@@ -110,6 +126,6 @@ internal interface TradingNewsDao {
     """)
     suspend fun updatePriceAlertHeadline(deviceId: String, newsId: String, title: String)
 
-    @Query("UPDATE trading_news SET unread = 0 WHERE $NewsForDevice AND unread = 1")
-    suspend fun markRead(deviceId: String)
+    @Query("UPDATE trading_news SET unread = 0 WHERE $ActiveDeviceNews AND unread = 1")
+    suspend fun markRead()
 }

@@ -66,6 +66,26 @@ class TradingChartTouchTest {
         fixture.assertOutsideDragStaysWithPage()
     }
 
+    @Test fun aMaskedChartCancelsItsGestureAndLetsThePageScrollOverIt() {
+        val fixture = PageFixture()
+        val host = fixture.page.getChildAt(0) as TradingChartHost<*>
+        fixture.touch(MotionEvent.ACTION_DOWN, 120f to 200f)
+        host.setMarketMasked(true)
+        assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_CANCEL), fixture.chartActions)
+        assertFalse(fixture.page.blocksInterception)
+        assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS, host.importantForAccessibility)
+
+        fixture.touch(MotionEvent.ACTION_DOWN, 120f to 200f)
+        fixture.touch(MotionEvent.ACTION_MOVE, 120f to 150f)
+        fixture.touch(MotionEvent.ACTION_UP, 120f to 150f)
+        assertEquals(MotionEvent.ACTION_CANCEL, fixture.chartActions.last())
+        assertEquals(1, fixture.page.moves)
+
+        host.setMarketMasked(false)
+        fixture.touch(MotionEvent.ACTION_DOWN, 120f to 200f)
+        assertEquals(MotionEvent.ACTION_DOWN, fixture.chartActions.last())
+    }
+
     private class PageFixture(withChartHost: Boolean = true) {
         private val context = ApplicationProvider.getApplicationContext<Context>()
         val page = DraggingPage(context)

@@ -62,7 +62,9 @@ import com.txl.mebot.data.trading.TradingInterval
 import com.txl.mebot.data.trading.TradingPositionReview
 import com.txl.mebot.data.trading.TradingReviewOrder
 import com.txl.mebot.data.trading.TradingReviewSnapshot
+import com.txl.mebot.data.trading.TradingStopProtection
 import com.txl.mebot.data.trading.TradingTrendDirection
+import com.txl.mebot.data.trading.TradingYuanRate
 import com.txl.mebot.data.trading.coversCandle
 import com.txl.mebot.data.trading.reviewOrders
 import com.txl.mebot.data.trading.tradingProblem
@@ -85,7 +87,7 @@ private val ReviewIntervals = listOf(
 private data class ReviewChartData(val bars: List<TradingCandle>, val snapshot: TradingReviewSnapshot)
 
 @Composable
-internal fun TradingPositionHistoryHeading(summary: TradingHistorySummary?) {
+internal fun TradingPositionHistoryHeading(summary: TradingHistorySummary?, yuanRate: TradingYuanRate? = null) {
     val typography = MaterialTheme.typography
     val netPnl = summary?.netPnl
     val winRate = summary?.winRatePercent?.let { String.format(Locale.getDefault(), "%.1f%%", it) } ?: "—"
@@ -104,7 +106,7 @@ internal fun TradingPositionHistoryHeading(summary: TradingHistorySummary?) {
         Text(
             stringResource(
                 R.string.trading_history_net_pnl,
-                netPnl?.let { formatTradingPnl(it, showPositiveSign = true) } ?: "—",
+                netPnl?.let { formatTradingMoney(it, yuanRate, showPositiveSign = true) } ?: "—",
             ),
             style = valueStyle,
             color = pnlColor(netPnl),
@@ -118,7 +120,7 @@ internal fun TradingPositionHistoryHeading(summary: TradingHistorySummary?) {
 }
 
 @Composable
-internal fun TradingClosedPositionCard(position: TradingClosedPosition, onClick: () -> Unit) {
+internal fun TradingClosedPositionCard(position: TradingClosedPosition, yuanRate: TradingYuanRate? = null, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val typography = MaterialTheme.typography
     val pnl = position.realizedPnl.toBigDecimal()
@@ -159,7 +161,7 @@ internal fun TradingClosedPositionCard(position: TradingClosedPosition, onClick:
                 Text(
                     stringResource(
                         R.string.trading_history_realized_pnl,
-                        formatTradingPnl(pnl, showPositiveSign = true),
+                        formatTradingMoney(pnl, yuanRate, showPositiveSign = true),
                     ),
                     modifier = Modifier.widthIn(max = 150.dp),
                     style = typography.labelLarge,
@@ -196,6 +198,7 @@ internal fun TradingPositionReviewDialog(
     initialInterval: TradingInterval,
     model: TradingViewModel,
     onDismiss: () -> Unit,
+    stopProtection: TradingStopProtection = TradingStopProtection.CLEAR,
 ) {
     val colors = MaterialTheme.colorScheme
     val typography = MaterialTheme.typography
@@ -224,7 +227,8 @@ internal fun TradingPositionReviewDialog(
     var retry by remember(position) { mutableStateOf(0) }
     var candles by remember(contract, position, interval) { mutableStateOf<Result<ReviewChartData>?>(null) }
     var laterUnavailable by remember(contract, position, interval) { mutableStateOf(false) }
-    LaunchedEffect(contract, position, interval, focus, retry) {
+    LaunchedEffect(contract, position, interval, focus, retry, stopProtection.masksMarket) {
+        if (stopProtection.masksMarket) return@LaunchedEffect
         if (candles?.getOrNull()?.bars?.coversCandle(interval, focus) != true) {
             candles = null
             laterUnavailable = false
@@ -297,6 +301,7 @@ internal fun TradingPositionReviewDialog(
                             positionRange = positionRange,
                             fillQuantityLabels = fillQuantityLabels,
                             hasLater = data.snapshot.hasNewerThan(data.bars.last().time),
+                            stopProtection = stopProtection,
                         ) {
                             if (laterUnavailable || data.snapshot.problem != null) {
                                 Text(
@@ -309,6 +314,10 @@ internal fun TradingPositionReviewDialog(
                                     color = colors.onSurfaceVariant,
                                 )
                             }
+                        }
+                    } else if (stopProtection.masksMarket) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            ChartProtectionNotice(stopProtection)
                         }
                     } else {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

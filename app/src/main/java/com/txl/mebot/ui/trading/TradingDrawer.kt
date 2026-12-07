@@ -100,6 +100,7 @@ internal fun TradingDrawer(
     quote: MarketQuote?,
     openPositionSymbols: Set<String>,
     backEvents: ReceiveChannel<Unit>,
+    marketMasked: Boolean = false,
     content: @Composable (openContracts: () -> Unit, openNews: () -> Unit) -> Unit,
 ) {
     val drawer = rememberDrawerState(DrawerValue.Closed)
@@ -107,7 +108,8 @@ internal fun TradingDrawer(
     var panel by rememberSaveable { mutableStateOf(TradingDrawerPanel.CONTRACTS) }
     var openedUnread by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     val openingOrOpen = drawer.targetValue == DrawerValue.Open
-    val showContent = openingOrOpen || drawer.isOpen
+    val animating = drawer.isAnimationRunning
+    val showContent = openingOrOpen || drawer.isOpen || animating
     val newsVisible = openingOrOpen && panel == TradingDrawerPanel.NEWS
     val watchlistVisible = openingOrOpen && panel == TradingDrawerPanel.CONTRACTS
     DisposableEffect(model, watchlistVisible) {
@@ -147,7 +149,8 @@ internal fun TradingDrawer(
         val width = maxOf(preferredWidth, headerWidth).coerceAtMost(maxWidth * 0.90f)
         ModalNavigationDrawer(
             drawerState = drawer,
-            gesturesEnabled = showContent,
+            // While opening, the built-in drag handler would consume the rows' initial touch.
+            gesturesEnabled = showContent && !(openingOrOpen && animating),
             scrimColor = Color.Black.copy(alpha = 0.42f),
             drawerContent = {
                 ModalDrawerSheet(
@@ -160,6 +163,7 @@ internal fun TradingDrawer(
                         when (panel) {
                             TradingDrawerPanel.CONTRACTS -> TradingWatchlist(
                                 model, contract, selectedPrice, quote, openPositionSymbols, animatePositions = watchlistVisible,
+                                marketMasked = marketMasked,
                             ) { selected ->
                                 close()
                                 model.selectContract(selected)
@@ -196,6 +200,7 @@ private fun TradingWatchlist(
     quote: MarketQuote?,
     openPositionSymbols: Set<String>,
     animatePositions: Boolean,
+    marketMasked: Boolean,
     onSelect: (TradingContract) -> Unit,
 ) {
     val customTitle by model.watchlistTitle.collectAsStateWithLifecycle()
@@ -344,7 +349,7 @@ private fun TradingWatchlist(
         ) { item, position ->
             val current = item.symbol == selected.symbol
             val watchlistQuote = quotes[item.symbol]
-            val cardQuote = if (current) quote ?: watchlistQuote else watchlistQuote
+            val cardQuote = (if (current) quote ?: watchlistQuote else watchlistQuote).takeUnless { marketMasked }
             val customIcon by remember(model, item.symbol) { model.observeCustomContractIcon(item.symbol) }
                 .collectAsStateWithLifecycle(initialValue = null)
             TradingContractCard(
@@ -353,7 +358,7 @@ private fun TradingWatchlist(
                 hasPosition = item.symbol in openPositionSymbols,
                 categoryBackground = categories[item.symbol]?.let(categoryColors::get)?.background,
                 positionProgress = positionProgress,
-                price = selectedPrice.takeIf { current } ?: cardQuote?.lastPrice,
+                price = selectedPrice.takeIf { current && !marketMasked } ?: cardQuote?.lastPrice,
             ) {
                 if (mode == WatchlistMode.EDIT) editingSymbol = item.symbol else onSelect(item)
             }
@@ -381,7 +386,8 @@ private fun TradingWatchlist(
         )
     }
     if (showingPerformance) {
-        TradingPerformanceDialog(observe = model::performance, onDismiss = { showingPerformance = false })
+        val yuanRate by model.yuanRate.collectAsStateWithLifecycle(initialValue = null)
+        TradingPerformanceDialog(observe = model::performance, yuanRate = yuanRate, onDismiss = { showingPerformance = false })
     }
     if (editingTitle) {
         TradingWatchlistTitleDialog(title, defaultTitle, onDismiss = { editingTitle = false }) { value ->

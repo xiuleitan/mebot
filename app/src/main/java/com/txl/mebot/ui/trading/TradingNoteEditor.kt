@@ -104,6 +104,7 @@ internal fun TradingNoteAndNews(
     onOpenNews: () -> Unit,
     onEdit: () -> Unit,
     hasUnreadNews: Boolean = false,
+    hasRecentMessages: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val fonts = MaterialTheme.typography
@@ -147,7 +148,7 @@ internal fun TradingNoteAndNews(
             contentColor = colors.onSurfaceVariant,
             border = BorderStroke(1.dp, colors.outlineVariant),
         ) {
-            TradingNewsPreview(latestNews, hasUnreadNews)
+            TradingNewsPreview(latestNews, hasUnreadNews, hasRecentMessages)
         }
     }
 }

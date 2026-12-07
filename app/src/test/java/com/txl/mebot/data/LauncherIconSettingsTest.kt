@@ -28,7 +28,9 @@ class LauncherIconSettingsTest {
         assertEquals(LauncherIcon.Pink, settings.selected())
         assertLauncher(LauncherIcon.Pink)
 
-        for (icon in listOf(LauncherIcon.Classic, LauncherIcon.LuckyCat, LauncherIcon.Classic, LauncherIcon.Pink, LauncherIcon.LuckyCat)) {
+        val switches = LauncherIcon.entries.filter { it != LauncherIcon.Pink } +
+            listOf(LauncherIcon.Pink, LauncherIcon.MorningLight, LauncherIcon.Classic)
+        for (icon in switches) {
             settings.select(icon)
             assertLauncher(icon)
             assertEquals(icon, LauncherIconSettings(app).selected())

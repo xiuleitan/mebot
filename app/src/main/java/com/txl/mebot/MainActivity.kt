@@ -31,11 +31,24 @@ import com.txl.mebot.ui.dayima.DayimaChatViewModel
 import com.txl.mebot.ui.subscriptions.SubscriptionsViewModel
 import com.txl.mebot.ui.theme.AppTheme
 import com.txl.mebot.ui.theme.MebotTheme
+import com.txl.mebot.ui.trading.TradingIdleReturnPreferences
 
 class MainActivity : ComponentActivity() {
     private var pendingHomeEvent by mutableStateOf<String?>(null)
     private var pendingReminderId by mutableStateOf<String?>(null)
     private var pendingSubscriptionId by mutableStateOf<String?>(null)
+    private val tradingIdleReturn by lazy { TradingIdleReturnPreferences(this) }
+    private var tradingIdleIntervalExpired by mutableStateOf(false)
+
+    override fun onStart() {
+        tradingIdleIntervalExpired = tradingIdleReturn.consumeExpiredInterval()
+        super.onStart()
+    }
+
+    override fun onStop() {
+        tradingIdleReturn.recordBackground()
+        super.onStop()
+    }
 
     override fun onResume() {
         super.onResume()
@@ -101,6 +114,8 @@ class MainActivity : ComponentActivity() {
                             onThemeSelected = appearance::selectTheme, themeSaveFailed = state.saveFailed,
                             appearanceModel = appearance,
                             onTradingSystemBarsChanged = { tradingSystemBars = it },
+                            tradingIdleIntervalExpired = tradingIdleIntervalExpired,
+                            onTradingIdleIntervalHandled = { tradingIdleIntervalExpired = false },
                             conversationModel = conversations,
                             scheduleModel = schedules, scheduleEditorModel = scheduleEditor,
                             flashnoteModel = flashnotes,

@@ -63,7 +63,7 @@ private val NewsMinute = DateTimeFormatter.ofPattern("HH:mm")
 private val NewsMonthDay = DateTimeFormatter.ofPattern("MM-dd")
 private val NewsFullDate = DateTimeFormatter.ofPattern("uuuu-MM-dd")
 private val NewsHeadlineMinHeight = 38.dp
-private val MainNewsAccent = Color(0xFFFFC45C)
+private val NewsAccent = Color(0xFFFFC45C)
 private val PriceAlertHeadlineColor = Color(0xFF72E3A2)
 
 private fun newsCalendar(): Pair<ZoneId, LocalDate> {
@@ -75,39 +75,53 @@ private fun newsCalendar(): Pair<ZoneId, LocalDate> {
 internal fun TradingNewsPreview(
     latest: List<TradingNewsStory>,
     hasUnread: Boolean,
+    hasRecentMessages: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val fonts = MaterialTheme.typography
+    val story = latest.asSequence()
+        .filterNot { it.channel == TradingNewsChannel.PRICE_ALERT }
+        .maxByOrNull { it.publishedAt }
     val unreadDescription = if (hasUnread) stringResource(R.string.trading_news_unread) else null
     Box(
         Modifier.heightIn(min = 48.dp).fillMaxHeight()
             .semantics { unreadDescription?.let { stateDescription = it } },
-        contentAlignment = Alignment.CenterStart,
+        contentAlignment = if (hasRecentMessages) Alignment.TopStart else Alignment.CenterStart,
     ) {
         Column(
             Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
-            horizontalAlignment = if (latest.isEmpty()) Alignment.CenterHorizontally else Alignment.Start,
+            horizontalAlignment = if (story == null) Alignment.CenterHorizontally else Alignment.Start,
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            if (latest.isEmpty()) {
+            if (hasRecentMessages) {
+                Text(
+                    stringResource(R.string.trading_news_recent_message),
+                    Modifier.align(Alignment.End)
+                        .background(TradingDown.copy(alpha = 0.12f), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                    style = fonts.labelSmall,
+                    color = TradingDown,
+                )
+            }
+            if (story == null) {
                 Text(stringResource(R.string.trading_news), style = fonts.bodySmall)
             } else {
-                for (story in latest) {
-                    Column {
-                        Text(stringResource(story.channel.nameResource), style = fonts.labelSmall, color = colors.primary)
-                        Text(
-                            story.displayTitle, style = fonts.bodySmall,
-                            color = story.channel.headlineColor(colors.onSurface),
-                            maxLines = 2, overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                Column {
+                    Text(
+                        stringResource(story.channel.nameResource), style = fonts.labelSmall,
+                        color = colors.primary,
+                    )
+                    Text(
+                        story.displayTitle, style = fonts.bodySmall, color = story.channel.headlineColor,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
         if (hasUnread) {
             Box(
                 Modifier.align(Alignment.TopStart).padding(start = 3.dp, top = 3.dp)
-                    .size(5.dp).background(MainNewsAccent, CircleShape),
+                    .size(5.dp).background(NewsAccent, CircleShape),
             )
         }
     }
@@ -236,7 +250,7 @@ private fun TradingNewsHeadline(story: TradingNewsStory, time: String, unread: B
                         Text(
                             time,
                             modifier = Modifier.semantics { stateDescription = timeDescription }
-                                .background(if (mainNews) MainNewsAccent else Color.Transparent, RoundedCornerShape(4.dp))
+                                .background(if (mainNews) NewsAccent else Color.Transparent, RoundedCornerShape(4.dp))
                                 .padding(horizontal = 3.dp, vertical = 1.dp),
                             style = fonts.labelSmall.copy(fontFeatureSettings = "tnum"),
                             color = if (mainNews) TradingBackground else colors.onSurfaceVariant,
@@ -246,14 +260,14 @@ private fun TradingNewsHeadline(story: TradingNewsStory, time: String, unread: B
                         if (unread) {
                             Box(
                                 Modifier.align(Alignment.TopEnd).offset(x = 3.dp, y = (-2).dp).size(6.dp)
-                                    .background(MainNewsAccent, CircleShape)
+                                    .background(NewsAccent, CircleShape)
                                     .border(1.dp, colors.surfaceContainer, CircleShape),
                             )
                         }
                     }
                     Text(
                         story.displayTitle, Modifier.weight(1f).alignByBaseline(), style = fonts.bodySmall,
-                        color = story.channel.headlineColor(colors.onSurface),
+                        color = story.channel.headlineColor,
                     )
                 }
             }
@@ -261,11 +275,11 @@ private fun TradingNewsHeadline(story: TradingNewsStory, time: String, unread: B
     }
 }
 
-private fun TradingNewsChannel.headlineColor(defaultColor: Color): Color = when (this) {
-    TradingNewsChannel.MAIN -> MainNewsAccent
-    TradingNewsChannel.PRICE_ALERT -> PriceAlertHeadlineColor
-    TradingNewsChannel.TRADFI -> defaultColor
-}
+private val TradingNewsChannel.headlineColor: Color
+    get() = when (this) {
+        TradingNewsChannel.MAIN, TradingNewsChannel.TRADFI -> NewsAccent
+        TradingNewsChannel.PRICE_ALERT -> PriceAlertHeadlineColor
+    }
 
 private val TradingNewsChannel.nameResource: Int
     get() = when (this) {

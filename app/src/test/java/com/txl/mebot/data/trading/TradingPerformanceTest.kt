@@ -32,7 +32,7 @@ class TradingPerformanceTest {
         assertEquals(third, report.through)
         assertEquals("-25", report.profit?.toPlainString())
         assertEquals("250", report.withdrawn?.toPlainString())
-        assertEquals(listOf(0.0, 10.0, -1.0), report.returns.map { it.percent.toDouble() })
+        assertEquals(listOf("0", "125", "-25"), report.profitHistory.map { it.amountUsdt.toPlainString() })
         assertEquals(-1.0, checkNotNull(report.monthReturnPercent).toDouble(), 0.0001)
         assertEquals(10.0, checkNotNull(report.maxDrawdownPercent).toDouble(), 0.0001)
         assertEquals(50.0, checkNotNull(report.winRatePercent), 0.0001)
@@ -54,7 +54,7 @@ class TradingPerformanceTest {
             listOf(TradingWalletTransfer(third, "-30".toBigDecimal()))))
         val updated = summarizeTradingPerformance(completed, emptyList(), tradingDay(third) + 1)
         assertEquals(third, updated.through)
-        assertEquals(listOf(0.0, -20.0, -20.0), updated.returns.map { it.percent.toDouble() })
+        assertEquals(listOf("0", "-20", "-20"), updated.profitHistory.map { it.amountUsdt.toPlainString() })
         assertEquals("30", updated.withdrawn?.toPlainString())
     }
 
@@ -68,7 +68,7 @@ class TradingPerformanceTest {
         )
         val report = summarizeTradingPerformance(days, emptyList(), tradingDay(second) + 1)
         assertEquals("100", report.profit?.toPlainString())
-        assertEquals(1, report.returns.size)
+        assertEquals(listOf("0", "100"), report.profitHistory.map { it.amountUsdt.toPlainString() })
         assertNull(report.monthReturnPercent)
         assertNull(report.maxDrawdownPercent)
     }

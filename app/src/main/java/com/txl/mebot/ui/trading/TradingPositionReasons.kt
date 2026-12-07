@@ -31,6 +31,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -46,6 +47,8 @@ import androidx.compose.ui.unit.dp
 import com.txl.mebot.R
 import com.txl.mebot.data.trading.POSITION_REASON_LIMIT
 import com.txl.mebot.data.trading.TradingPositionReasons
+
+private val PositionReasonGold = Color(0xFFFFD56B)
 
 internal class TradingReasonEditorFocus {
     var editor: LayoutCoordinates? = null
@@ -162,7 +165,7 @@ private fun PositionReasonField(label: Int, value: String, showLabel: Boolean, o
         value = value,
         onValueChange = { onChange(it.take(POSITION_REASON_LIMIT)) },
         modifier = Modifier.fillMaxWidth().semantics { contentDescription = title },
-        textStyle = style.copy(color = colors.onSurface),
+        textStyle = style.copy(color = PositionReasonGold),
         cursorBrush = SolidColor(colors.primary),
         maxLines = 3,
         decorationBox = { input ->
@@ -200,6 +203,7 @@ internal fun TradingReviewReasons(
 ) {
     val typography = MaterialTheme.typography
     val colors = MaterialTheme.colorScheme
+    val openingReason = reasons.opening?.takeIf(String::isNotBlank)
     Surface(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 5.dp),
         shape = RoundedCornerShape(8.dp),
@@ -217,8 +221,9 @@ internal fun TradingReviewReasons(
                     style = typography.labelMedium, color = colors.onSurfaceVariant,
                 )
                 Text(
-                    reasons.opening?.takeIf(String::isNotBlank) ?: stringResource(R.string.trading_position_unrecorded),
+                    openingReason ?: stringResource(R.string.trading_position_unrecorded),
                     style = typography.bodySmall,
+                    color = if (openingReason == null) colors.onSurface else PositionReasonGold,
                 )
             }
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {

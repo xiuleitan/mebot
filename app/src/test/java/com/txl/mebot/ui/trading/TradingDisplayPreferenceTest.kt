@@ -3,12 +3,15 @@ package com.txl.mebot.ui.trading
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.txl.mebot.MebotApplication
+import com.txl.mebot.data.local.TradingFill
 import com.txl.mebot.data.local.TradingWatchedContract
 import com.txl.mebot.data.trading.TradingContract
 import com.txl.mebot.data.trading.TradingInterval
+import com.txl.mebot.data.trading.TradingPosition
+import com.txl.mebot.data.trading.TradingPositionDetails
+import com.txl.mebot.data.trading.TradingPositionKey
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -34,18 +37,19 @@ class TradingDisplayPreferenceTest {
     }
 
     @Test
-    fun aPreviouslySavedMonthlyChartOpensWeeklyAndNewSelectionsStillRestore() {
+    fun previouslySavedMinuteIntervalsFallBackToOneHourAndMonthlyRestores() {
         val application = ApplicationProvider.getApplicationContext<MebotApplication>()
         val display = application.getSharedPreferences("trading_display", Context.MODE_PRIVATE)
-        assertTrue(display.edit().putString("interval", "1M").commit())
+        for (interval in listOf("1m", "5m", "15m")) {
+            assertTrue(display.edit().putString("interval", interval).commit())
+            assertEquals(TradingInterval.H1, TradingViewModel(application).state.value.interval)
+        }
 
         val model = TradingViewModel(application)
-        assertEquals(TradingInterval.W1, model.state.value.interval)
+        model.selectInterval(TradingInterval.M1)
+        assertEquals(TradingInterval.H1, model.state.value.interval)
         model.selectInterval(TradingInterval.MONTH1)
-        assertEquals(TradingInterval.W1, model.state.value.interval)
-
-        model.selectInterval(TradingInterval.D1)
-        assertEquals(TradingInterval.D1, TradingViewModel(application).state.value.interval)
+        assertEquals(TradingInterval.MONTH1, TradingViewModel(application).state.value.interval)
     }
 
     @Test
@@ -83,22 +87,57 @@ class TradingDisplayPreferenceTest {
     }
 
     @Test
-    fun fillScopeRestoresTheLastChoiceAfterReopeningAndSwitchingContracts() {
+    fun fillScopeCyclesAndRestoresTheLastChoiceAfterReopeningAndSwitchingContracts() {
         val application = ApplicationProvider.getApplicationContext<MebotApplication>()
         val initial = TradingViewModel(application)
-        assertFalse(initial.state.value.onlyCurrentPosition)
+        assertEquals(TradingFillScope.ALL, initial.state.value.fillScope)
 
-        initial.toggleFillScope()
-        assertTrue(initial.state.value.onlyCurrentPosition)
+        initial.cycleFillScope()
+        assertEquals(TradingFillScope.CURRENT, initial.state.value.fillScope)
         val reopened = TradingViewModel(application)
-        assertTrue(reopened.state.value.onlyCurrentPosition)
+        assertEquals(TradingFillScope.CURRENT, reopened.state.value.fillScope)
 
+        reopened.cycleFillScope()
+        assertEquals(TradingFillScope.HIDDEN, reopened.state.value.fillScope)
         reopened.selectContract(TradingContract.ETH)
         reopened.selectInterval(TradingInterval.H4)
-        assertTrue(reopened.state.value.onlyCurrentPosition)
-        reopened.toggleFillScope()
-        assertFalse(reopened.state.value.onlyCurrentPosition)
-        assertFalse(TradingViewModel(application).state.value.onlyCurrentPosition)
+        assertEquals(TradingFillScope.HIDDEN, reopened.state.value.fillScope)
+        assertEquals(TradingFillScope.HIDDEN, TradingViewModel(application).state.value.fillScope)
+
+        reopened.cycleFillScope()
+        assertEquals(TradingFillScope.ALL, reopened.state.value.fillScope)
+        assertEquals(TradingFillScope.ALL, TradingViewModel(application).state.value.fillScope)
+    }
+
+    @Test
+    fun fillScopeUsesTheLegacyCurrentSettingUntilAThreeModeChoiceIsSaved() {
+        val application = ApplicationProvider.getApplicationContext<MebotApplication>()
+        val display = application.getSharedPreferences("trading_display", Context.MODE_PRIVATE)
+        assertTrue(display.edit().putBoolean("only_current_position", true).commit())
+
+        val model = TradingViewModel(application)
+        assertEquals(TradingFillScope.CURRENT, model.state.value.fillScope)
+        model.cycleFillScope()
+        assertEquals(TradingFillScope.HIDDEN, TradingViewModel(application).state.value.fillScope)
+    }
+
+    @Test
+    fun fillScopesShowHistoryCurrentFillsOrAnEmptyChartLayer() {
+        val prior = TradingFill("scope", 1L, 1L, 100L, "SELL", "BOTH", "60000", "1", "0")
+        val opening = prior.copy(tradeId = 2L, orderId = 2L, time = 200L, side = "BUY")
+        val addition = opening.copy(tradeId = 3L, orderId = 3L, time = 300L)
+        val key = TradingPositionKey("scope", "open")
+        val position = TradingPositionDetails(
+            TradingPosition("LONG", "BOTH", 300L, "2", "60000", "60100", "200"),
+            key, key, openingFill = opening, trendAtOpen = null,
+        )
+        val fills = listOf(prior, opening, addition)
+        val state = TradingState(fills = fills, positions = listOf(position))
+        val current = state.copy(fillScope = TradingFillScope.CURRENT)
+        assertEquals(fills, state.chartFills())
+        assertEquals(listOf(opening, addition), current.chartFills())
+        assertTrue(current.copy(positions = emptyList()).chartFills().isEmpty())
+        assertTrue(state.copy(fillScope = TradingFillScope.HIDDEN).chartFills().isEmpty())
     }
 
     @Test

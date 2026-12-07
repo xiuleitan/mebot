@@ -11,19 +11,23 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Upsert
 import com.txl.mebot.data.trading.BTC_CONTRACT
+import com.txl.mebot.data.trading.InitialPlannedStopSuffix
 import com.txl.mebot.data.trading.POSITION_HISTORY_PAGE
 import com.txl.mebot.data.trading.TradingPerformanceClose
 import kotlinx.coroutines.flow.Flow
 
 internal const val SHARED_TREND_SYMBOL = "*"
+internal const val ActiveTradingConnectionId = 1
 
 @Entity(tableName = "trading_connection")
 internal data class TradingConnection(
-    @PrimaryKey val id: Int = 1,
+    @PrimaryKey val id: Int = ActiveTradingConnectionId,
     val scope: String,
     val ciphertext: ByteArray?,
     val iv: ByteArray?,
 )
+
+internal data class TradingConnectionStatus(val id: Int, val scope: String)
 
 @Entity(tableName = "trading_fill_sync", primaryKeys = ["scope", "symbol"])
 internal data class TradingFillSync(
@@ -126,6 +130,8 @@ internal data class TradingClosedPosition(
     val symbol: String = BTC_CONTRACT,
 )
 
+internal data class TradingPositionOpening(val symbol: String, val positionSide: String, val tradeId: Long)
+
 @Entity(
     tableName = "trading_watchlist",
     foreignKeys = [ForeignKey(MediaAssetEntity::class, ["id"], ["iconAssetId"])],
@@ -186,6 +192,18 @@ internal interface TradingDao {
 
     @Query("SELECT * FROM trading_closed_positions WHERE scope = (SELECT scope FROM trading_connection WHERE id = 1) AND symbol = :symbol ORDER BY closedAt DESC, closingTradeId DESC LIMIT :limit")
     fun observeClosedPositions(symbol: String = BTC_CONTRACT, limit: Int = POSITION_HISTORY_PAGE): Flow<List<TradingClosedPosition>>
+
+    @Query("SELECT MAX(closedAt) FROM trading_closed_positions WHERE scope = (SELECT scope FROM trading_connection WHERE id = 1)")
+    fun observeLastAccountClose(): Flow<Long?>
+
+    @Query("SELECT MAX(closedAt) FROM trading_closed_positions WHERE scope = :scope")
+    suspend fun lastAccountClose(scope: String): Long?
+
+    @Query("""
+        SELECT symbol, positionSide, firstTradeId AS tradeId FROM trading_closed_positions
+        WHERE scope = :scope AND openingKnown = 1 AND firstTradeAt BETWEEN :from AND :through
+    """)
+    suspend fun closedPositionOpenings(scope: String, from: Long, through: Long): List<TradingPositionOpening>
 
     @Query("""
         SELECT realizedPnl FROM trading_closed_positions
@@ -252,6 +270,24 @@ internal interface TradingDao {
     @Upsert
     suspend fun savePositionPlan(plan: TradingPositionPlanEntity)
 
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun keepInitialStop(plan: TradingPositionPlanEntity)
+
+    @Query("""
+        SELECT * FROM trading_position_plans
+        WHERE scope = :scope AND symbol = :symbol AND positionKey LIKE :prefix || '%' || '$InitialPlannedStopSuffix'
+    """)
+    suspend fun initialPlannedStopSnapshots(scope: String, symbol: String, prefix: String): List<TradingPositionPlanEntity>
+
+    @Query("SELECT stopLoss FROM trading_position_plans WHERE scope = :scope AND symbol = :symbol AND positionKey GLOB :keys AND stopLoss IS NOT NULL")
+    suspend fun profitStopPrices(scope: String, symbol: String, keys: String): List<String>
+
+    @Query("DELETE FROM trading_position_plans WHERE scope = :scope AND symbol = :symbol AND positionKey GLOB :keys")
+    suspend fun clearProfitStopPrices(scope: String, symbol: String, keys: String)
+
+    @Upsert
+    suspend fun saveProfitStopPrices(plans: List<TradingPositionPlanEntity>)
+
     @Query("SELECT * FROM trading_trend WHERE symbol = :symbol")
     fun observeTrend(symbol: String): Flow<TradingTrendEntity?>
 
@@ -276,8 +312,14 @@ internal interface TradingDao {
     @Query("SELECT * FROM trading_connection WHERE id = 1")
     suspend fun connection(): TradingConnection?
 
-    @Query("SELECT EXISTS(SELECT 1 FROM trading_connection WHERE id = 1 AND ciphertext IS NOT NULL)")
-    fun observeConnectionConfigured(): Flow<Boolean>
+    @Query("SELECT id, scope FROM trading_connection WHERE ciphertext IS NOT NULL")
+    fun observeConnectionStatuses(): Flow<List<TradingConnectionStatus>>
+
+    @Query("SELECT * FROM trading_connection WHERE id = :id AND ciphertext IS NOT NULL")
+    suspend fun savedConnection(id: Int): TradingConnection?
+
+    @Query("DELETE FROM trading_connection WHERE id = :id AND id <> 1")
+    suspend fun removeSavedConnection(id: Int)
 
     @Query("SELECT scope FROM trading_connection WHERE id = 1 AND ciphertext IS NOT NULL")
     fun observeConnectedScope(): Flow<String?>
@@ -300,8 +342,30 @@ internal interface TradingDao {
     @Query("SELECT * FROM trading_fill_sync WHERE scope = :scope AND symbol = :symbol")
     suspend fun fillSync(scope: String, symbol: String): TradingFillSync?
 
+    @Query("SELECT symbol FROM trading_fill_sync WHERE scope = :scope AND symbol <> ''")
+    suspend fun syncedSymbols(scope: String): List<String>
+
     @Upsert
     suspend fun saveFillSync(sync: TradingFillSync)
+
+    // The empty key is the common lower bound for future history syncs, across accounts and symbols.
+    @Query("SELECT fromTime FROM trading_fill_sync WHERE scope = '' AND symbol = ''")
+    suspend fun tradingHistoryStart(): Long?
+
+    @Query("DELETE FROM trading_fill_sync")
+    suspend fun clearFillSyncs()
+
+    @Query("DELETE FROM trading_fills")
+    suspend fun clearTradingFills()
+
+    @Query("DELETE FROM trading_closed_positions")
+    suspend fun clearClosedPositions()
+
+    @Query("DELETE FROM trading_position_plans")
+    suspend fun clearPositionPlans()
+
+    @Query("DELETE FROM trading_performance_days")
+    suspend fun clearPerformanceDays()
 
     @Query("UPDATE trading_fill_sync SET historyPending = 1 WHERE scope = :scope AND symbol = :symbol")
     suspend fun requestHistoryReplay(scope: String, symbol: String)

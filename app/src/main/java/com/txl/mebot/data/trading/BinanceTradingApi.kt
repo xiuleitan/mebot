@@ -37,6 +37,7 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -108,6 +109,40 @@ internal class BinanceTradingApi(
             onDisconnected = { close(it) },
         )
         awaitClose { socket.cancel() }
+    }
+
+    fun markPrices(symbols: Set<String>): Flow<TradingMarkUpdate> = callbackFlow {
+        val streams = symbols.joinToString("/") { markPriceStream(it.lowercase(Locale.ROOT)) }
+        val socket = marketSocket(
+            "$MarketStreamUrl?streams=$streams",
+            onMessage = { message ->
+                parseTradingMarkUpdate(message, symbols)?.let { update ->
+                    if (trySend(update).isFailure) close(TradingException(TradingProblem.RESPONSE))
+                }
+            },
+            onDisconnected = { close(it) },
+        )
+        awaitClose { socket.cancel() }
+    }
+
+    suspend fun markPriceMinutes(symbol: String, from: Long, through: Long): List<TradingMarkMinute> = decode {
+        val params = mapOf(
+            "symbol" to symbol, "interval" to "1m", "startTime" to from.toString(),
+            "endTime" to through.toString(), "limit" to "1000",
+        )
+        val rows = JSONArray(get(url(futures, "fapi/v1/markPriceKlines", params)))
+        buildList {
+            for (index in 0 until rows.length()) {
+                val row = rows.getJSONArray(index)
+                val open = row.getLong(0)
+                val close = row.getLong(6)
+                if (open < from || close > through) continue
+                val high = row.getString(2).toBigDecimal()
+                val low = row.getString(3).toBigDecimal()
+                require(close == open + 59_999L && low.signum() > 0 && high >= low)
+                add(TradingMarkMinute(open, close, high, low))
+            }
+        }.distinctBy { it.openTime }.sortedBy { it.openTime }
     }
 
     fun watchlistQuotes(symbols: Set<String>): Flow<Map<String, MarketQuote>> = channelFlow {
@@ -287,57 +322,72 @@ internal class BinanceTradingApi(
         }
 
         suspend fun walletTransfers(from: Long, through: Long): List<TradingWalletTransfer> = decode {
-            require(from <= through)
-            val pending = ArrayDeque(listOf(from..through))
             buildMap {
-                while (pending.isNotEmpty()) {
-                    val window = pending.removeFirst()
-                    val rows = JSONArray(signed(futures, "fapi/v1/income", mapOf(
-                        "incomeType" to "TRANSFER",
-                        "startTime" to window.first.toString(),
-                        "endTime" to window.last.toString(),
-                        "limit" to TransferPageSize.toString(),
-                    )))
-                    if (rows.length() >= TransferPageSize) {
-                        // A full page may be truncated. Narrow the time window before trusting it.
-                        require(window.first < window.last)
-                        require(rows.getJSONObject(0).getLong("time") in window)
-                        require(rows.getJSONObject(rows.length() - 1).getLong("time") in window)
-                        val middle = window.first + (window.last - window.first) / 2
-                        pending.addFirst((middle + 1)..window.last)
-                        pending.addFirst(window.first..middle)
-                        continue
-                    }
-                    for (index in 0 until rows.length()) {
-                        val row = rows.getJSONObject(index)
-                        val time = row.getLong("time")
-                        require(row.getString("incomeType") == "TRANSFER" && time in window)
-                        if (row.getString("asset") != TRADING_QUOTE_ASSET) continue
-                        val amount = row.getString("income").toBigDecimal()
-                        require(amount.toDouble().isFinite())
-                        val transfer = TradingWalletTransfer(time, amount)
-                        val previous = put(row.getLong("tranId"), transfer)
-                        require(previous == null || previous == transfer)
-                    }
+                forEachIncome(from, through, "TRANSFER") { row ->
+                    require(row.getString("incomeType") == "TRANSFER")
+                    if (row.getString("asset") != TRADING_QUOTE_ASSET) return@forEachIncome
+                    val amount = row.getString("income").toBigDecimal()
+                    require(amount.toDouble().isFinite())
+                    val transfer = TradingWalletTransfer(row.getLong("time"), amount)
+                    val previous = put(row.getLong("tranId"), transfer)
+                    require(previous == null || previous == transfer)
                 }
             }.values.toList()
         }
 
-        suspend fun positions(contract: TradingContract): TradingPositionSnapshot<TradingPosition> = decode {
+        suspend fun tradedSymbols(from: Long, through: Long): Set<String> = decode {
+            buildSet {
+                forEachIncome(from, through, type = null) { row ->
+                    val symbol = row.optString("symbol")
+                    if (normalizeUsdtSymbol(symbol) == symbol && row.optString("tradeId").toLongOrNull() != null) {
+                        add(symbol)
+                    }
+                }
+            }
+        }
+
+        private suspend fun forEachIncome(from: Long, through: Long, type: String?, read: (JSONObject) -> Unit) {
+            require(from <= through)
+            val pending = ArrayDeque(listOf(from..through))
+            while (pending.isNotEmpty()) {
+                val window = pending.removeFirst()
+                val params = buildMap {
+                    if (type != null) put("incomeType", type)
+                    put("startTime", window.first.toString())
+                    put("endTime", window.last.toString())
+                    put("limit", IncomePageSize.toString())
+                }
+                val rows = JSONArray(signed(futures, "fapi/v1/income", params))
+                if (rows.length() >= IncomePageSize) {
+                    // A full page may be truncated. Narrow the time window before using its rows.
+                    require(window.first < window.last)
+                    require(rows.getJSONObject(0).getLong("time") in window)
+                    require(rows.getJSONObject(rows.length() - 1).getLong("time") in window)
+                    val middle = window.first + (window.last - window.first) / 2
+                    pending.addFirst((middle + 1)..window.last)
+                    pending.addFirst(window.first..middle)
+                    continue
+                }
+                for (index in 0 until rows.length()) {
+                    val row = rows.getJSONObject(index)
+                    require(row.getLong("time") in window)
+                    read(row)
+                }
+            }
+        }
+
+        suspend fun positionsBySymbol(): Map<String, List<TradingPosition>> = decode {
             val rows = JSONArray(signed(futures, "fapi/v3/positionRisk"))
-            val openSymbols = mutableSetOf<String>()
-            val positions = buildList {
+            buildList {
                 for (index in 0 until rows.length()) {
                     val row = rows.getJSONObject(index)
                     val symbol = row.getString("symbol")
                     if (!symbol.endsWith(TRADING_QUOTE_ASSET)) continue
                     val amount = row.getString("positionAmt").toBigDecimal()
                     if (amount.signum() == 0) continue
-                    openSymbols.add(symbol)
-                    if (symbol != contract.symbol) continue
                     val side = row.getString("positionSide")
                     require(side in PositionSides)
-                    add(TradingPosition(
+                    add(symbol to TradingPosition(
                         side = if (side == "LONG" || side == "BOTH" && amount.signum() > 0) "LONG" else "SHORT",
                         positionSide = side,
                         updatedAt = row.optLong("updateTime"),
@@ -347,19 +397,155 @@ internal class BinanceTradingApi(
                         unrealizedPnl = decimal(row, "unRealizedProfit"),
                     ))
                 }
-            }
-            TradingPositionSnapshot(positions, openSymbols)
+            }.groupBy({ it.first }, { it.second })
         }
 
-        suspend fun fills(scope: String, contract: TradingContract, start: Long, end: Long): List<TradingFill> = decode {
+        suspend fun exitLevels(
+            symbol: String,
+            positions: List<TradingPosition>,
+        ): Map<TradingPosition, List<TradingExitLevel>> =
+            if (positions.isEmpty()) emptyMap() else conditionalOrders(symbol).exitLevels(positions)
+
+        suspend fun openOrders(symbol: String? = null): List<TradingOpenOrder> = openOrders(symbol, conditional = false)
+
+        suspend fun conditionalOrders(symbol: String? = null): List<TradingOpenOrder> = openOrders(symbol, conditional = true)
+
+        private suspend fun openOrders(symbol: String?, conditional: Boolean): List<TradingOpenOrder> = decode {
+            val path = if (conditional) "fapi/v1/openAlgoOrders" else "fapi/v1/openOrders"
+            val params = symbol?.let { mapOf("symbol" to it) }.orEmpty()
+            val rows = JSONArray(signed(futures, path, params))
+            buildList {
+                for (index in 0 until rows.length()) {
+                    val row = rows.getJSONObject(index)
+                    val orderSymbol = row.getString("symbol")
+                    if ((symbol != null && orderSymbol != symbol) || normalizeUsdtSymbol(orderSymbol) != orderSymbol) continue
+                    val status = row.getString(if (conditional) "algoStatus" else "status")
+                    if (status != "NEW" && (conditional || status != "PARTIALLY_FILLED")) continue
+                    val type = row.getString(if (conditional) "orderType" else "type")
+                    if (type !in PendingOrderTypes) continue
+                    add(row.toTradingOrder(orderSymbol, type, conditional))
+                }
+            }
+        }
+
+        suspend fun historicalStops(symbol: String, period: LongRange): List<TradingHistoricalStop> = decode {
+            val pending = ArrayDeque(listOf(period))
+            buildList {
+                while (pending.isNotEmpty()) {
+                    val window = pending.removeFirst()
+                    val rows = algoOrderHistory(symbol, window)
+                    if (rows.length() >= AlgoOrderHistoryLimit) {
+                        require(window.first < window.last)
+                        val middle = window.first + (window.last - window.first) / 2
+                        pending.addFirst(middle + 1..window.last)
+                        pending.addFirst(window.first..middle)
+                        continue
+                    }
+                    for (index in 0 until rows.length()) {
+                        val row = rows.getJSONObject(index)
+                        if (row.getString("symbol") != symbol || row.optString("algoStatus") !in HistoricalAlgoStatuses) continue
+                        val type = row.getString("orderType")
+                        if (type != "STOP" && type != "STOP_MARKET") continue
+                        val order = row.toTradingOrder(symbol, type, conditional = true)
+                        val createdAt = row.getLong("createTime")
+                        if (createdAt in window && order.exitKind == TradingExitKind.STOP_LOSS && order.price != null) {
+                            add(TradingHistoricalStop(row.getLong("algoId"), createdAt, order))
+                        }
+                    }
+                }
+            }.sortedWith(compareBy(TradingHistoricalStop::createdAt, TradingHistoricalStop::id))
+        }
+
+        fun orderExecutions(onPositionOrStopChanged: () -> Unit = {}): Flow<TradingOrderExecution> = callbackFlow {
+            val listenKey = decode { JSONObject(userStreamRequest("POST")).getString("listenKey").also { require(it.isNotBlank()) } }
+            val address = PrivateStreamUrl.toHttpUrl().newBuilder()
+                .addQueryParameter("listenKey", listenKey)
+                .addQueryParameter("events", "ORDER_TRADE_UPDATE/ALGO_UPDATE")
+                .build().toString()
+            val socket = marketSocket(address,
+                onMessage = { message ->
+                    val execution = parseOrderExecution(message)
+                    if (execution != null) {
+                        onPositionOrStopChanged()
+                        if (trySend(execution).isFailure) close(TradingException(TradingProblem.RESPONSE))
+                    } else {
+                        parseConditionalUpdate(message)?.let { conditional ->
+                            if (conditional.orderType in setOf("STOP", "STOP_MARKET")) onPositionOrStopChanged()
+                            val orderId = conditional.actualOrderId
+                            if (conditional.status == "FINISHED" && orderId != null) {
+                                launch {
+                                    val filled = exchangeResult { filledOrder(conditional.symbol, orderId) }.getOrNull()
+                                    if (filled != null) send(filled.copy(orderType = conditional.orderType))
+                                }
+                            }
+                        }
+                    }
+                },
+                onDisconnected = { close(it) },
+            )
+            val keepAlive = launch {
+                while (isActive) {
+                    delay(TimeUnit.MINUTES.toMillis(30))
+                    userStreamRequest("PUT")
+                }
+            }
+            awaitClose {
+                keepAlive.cancel()
+                socket.cancel()
+            }
+        }
+
+        private suspend fun userStreamRequest(method: String): String = readResponse(
+            Request.Builder().url(url(futures, "fapi/v1/listenKey"))
+                .header("X-MBX-APIKEY", credentials.key).method(method, "".toRequestBody()).build(),
+        )
+
+        suspend fun conditionalExecutionTypes(symbol: String, orderIds: Set<Long>): Map<Long, String> = decode {
+            if (orderIds.isEmpty()) return@decode emptyMap()
+            val rows = algoOrderHistory(symbol)
+            buildMap {
+                for (index in 0 until rows.length()) {
+                    val row = rows.getJSONObject(index)
+                    if (row.getString("symbol") != symbol) continue
+                    val id = row.optString("actualOrderId").toLongOrNull() ?: continue
+                    if (id in orderIds) put(id, row.getString("orderType"))
+                }
+            }
+        }
+
+        private suspend fun algoOrderHistory(symbol: String, period: LongRange? = null): JSONArray {
+            val params = buildMap {
+                put("symbol", symbol)
+                put("limit", AlgoOrderHistoryLimit.toString())
+                if (period != null) {
+                    put("startTime", period.first.toString())
+                    put("endTime", period.last.toString())
+                }
+            }
+            return JSONArray(signed(futures, "fapi/v1/allAlgoOrders", params))
+        }
+
+        suspend fun filledOrder(symbol: String, orderId: Long): TradingOrderExecution? = decode {
+            val row = JSONObject(signed(futures, "fapi/v1/order", mapOf("symbol" to symbol, "orderId" to orderId.toString())))
+            require(row.getString("symbol") == symbol && row.getLong("orderId") == orderId)
+            if (row.getString("status") != "FILLED" || row.getString("executedQty").toBigDecimal().signum() <= 0) return@decode null
+            val price = row.orderPrice("avgPrice") ?: return@decode null
+            val type = row.optString("origType").ifEmpty { row.getString("type") }
+            TradingOrderExecution(TradingOrderFill(symbol, orderId, price, row.getLong("updateTime")), type)
+        }
+
+        suspend fun fills(scope: String, contract: TradingContract, start: Long, end: Long): List<TradingFill> =
+            fills(scope, contract.symbol, start, end)
+
+        suspend fun fills(scope: String, symbol: String, start: Long, end: Long): List<TradingFill> = decode {
             val params = mapOf(
-                "symbol" to contract.symbol, "startTime" to start.toString(), "endTime" to end.toString(),
+                "symbol" to symbol, "startTime" to start.toString(), "endTime" to end.toString(),
                 "limit" to TRADE_PAGE.toString(),
             )
             val rows = JSONArray(signed(futures, "fapi/v1/userTrades", params))
             List(rows.length()) { index ->
                 val row = rows.getJSONObject(index)
-                require(row.getString("symbol") == contract.symbol)
+                require(row.getString("symbol") == symbol)
                 val side = row.getString("side")
                 val positionSide = row.getString("positionSide")
                 val time = row.getLong("time")
@@ -374,7 +560,7 @@ internal class BinanceTradingApi(
                     price = decimal(row, "price"),
                     quantity = decimal(row, "qty"),
                     realizedPnl = decimal(row, "realizedPnl"),
-                    symbol = contract.symbol,
+                    symbol = symbol,
                 )
             }
         }
@@ -388,10 +574,13 @@ internal class BinanceTradingApi(
         }
     }
 
-    private suspend fun get(url: HttpUrl, key: String? = null): String = suspendCancellableCoroutine { continuation ->
-        val request = Request.Builder().url(url).apply {
+    private suspend fun get(url: HttpUrl, key: String? = null): String = readResponse(
+        Request.Builder().url(url).apply {
             key?.let { header("X-MBX-APIKEY", it) }
-        }.get().build()
+        }.get().build(),
+    )
+
+    private suspend fun readResponse(request: Request): String = suspendCancellableCoroutine { continuation ->
         val call = client.newCall(request)
         continuation.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
@@ -421,10 +610,13 @@ internal class BinanceTradingApi(
 
     private companion object {
         const val MarketStreamUrl = "wss://fstream.binance.com/market/stream"
+        const val PrivateStreamUrl = "https://fstream.binance.com/private/ws"
         const val TickerSnapshotIntervalMillis = 20_000L
         const val TickerRateLimitMillis = 60_000L
         const val ResponseLimit = 2_000_000L
-        const val TransferPageSize = 1_000
+        const val IncomePageSize = 1_000
+        const val AlgoOrderHistoryLimit = 1_000
+        val HistoricalAlgoStatuses = setOf("NEW", "CANCELED", "EXPIRED", "TRIGGERING", "TRIGGERED", "FINISHED")
         val FillSides = setOf("BUY", "SELL")
         val PositionSides = setOf("BOTH", "LONG", "SHORT")
         val WritablePermissions = setOf(
@@ -433,7 +625,54 @@ internal class BinanceTradingApi(
             "enablePortfolioMarginTrading", "enableFixApiTrade", "enableCopyTrading",
         )
     }
+
+    private fun JSONObject.toTradingOrder(symbol: String, type: String, conditional: Boolean): TradingOpenOrder {
+        val side = getString("side")
+        val positionSide = getString("positionSide")
+        require(side in FillSides && positionSide in PositionSides)
+        val price = when {
+            type == "TRAILING_STOP_MARKET" -> orderPrice("activatePrice", "activationPrice")
+            conditional -> orderPrice("triggerPrice")
+            type == "LIMIT" -> orderPrice("price")
+            else -> orderPrice("stopPrice")
+        }
+        return TradingOpenOrder(symbol, side, positionSide, price, type,
+            reducePosition = optBoolean("closePosition") || optBoolean("reduceOnly"))
+    }
 }
+
+private fun JSONObject.orderPrice(vararg fields: String): String? = fields.firstNotNullOfOrNull { field ->
+    parsePositionPlanPrice(optString(field))?.stripTrailingZeros()?.toPlainString()
+}
+
+internal fun parseOrderExecution(message: String): TradingOrderExecution? = runCatching {
+    val envelope = JSONObject(message)
+    val event = envelope.optJSONObject("data") ?: envelope
+    if (event.optString("e") != "ORDER_TRADE_UPDATE") return null
+    val order = event.getJSONObject("o")
+    if (order.getString("x") != "TRADE" || order.getString("X") != "FILLED") return null
+    if (order.getString("z").toBigDecimal().signum() <= 0) return null
+    val symbol = order.getString("s")
+    val id = order.getLong("i")
+    val time = order.getLong("T")
+    require(normalizeUsdtSymbol(symbol) == symbol && id > 0 && time > 0)
+    val price = order.orderPrice("ap", "L") ?: return null
+    TradingOrderExecution(TradingOrderFill(symbol, id, price, time), order.optString("ot").ifEmpty { order.getString("o") })
+}.getOrNull()
+
+private data class ConditionalUpdate(val symbol: String, val actualOrderId: Long?, val orderType: String, val status: String)
+
+private fun parseConditionalUpdate(message: String): ConditionalUpdate? = runCatching {
+    val envelope = JSONObject(message)
+    val event = envelope.optJSONObject("data") ?: envelope
+    if (event.optString("e") != "ALGO_UPDATE") return null
+    val order = event.getJSONObject("o")
+    val symbol = order.getString("s")
+    val id = order.optString("ai").toLongOrNull()?.takeIf { it > 0 }
+    val type = order.getString("o")
+    require(normalizeUsdtSymbol(symbol) == symbol && type in PendingOrderTypes)
+    ConditionalUpdate(symbol, id, type, order.getString("X"))
+}.getOrNull()
 
 private data class TimedMarketQuote(val quote: MarketQuote, val closedAt: Long)
 
@@ -461,9 +700,25 @@ private fun parseListedContract(row: JSONObject): TradingContract? {
 }
 
 private fun tickerStream(streamSymbol: String): String = "$streamSymbol@ticker"
+private fun markPriceStream(streamSymbol: String): String = "$streamSymbol@markPrice@1s"
 private val TradingContract.tickerStream get() = tickerStream(streamSymbol)
-private val TradingContract.markPriceStream get() = "$streamSymbol@markPrice@1s"
+private val TradingContract.markPriceStream get() = markPriceStream(streamSymbol)
 private fun TradingContract.candleStream(interval: TradingInterval): String = "$streamSymbol@kline_${interval.apiValue}"
+
+internal data class TradingMarkUpdate(val symbol: String, val price: BigDecimal, val time: Long)
+internal data class TradingMarkMinute(val openTime: Long, val closeTime: Long, val high: BigDecimal, val low: BigDecimal)
+
+internal fun parseTradingMarkUpdate(message: String, symbols: Set<String>): TradingMarkUpdate? = runCatching {
+    val envelope = JSONObject(message)
+    val data = envelope.getJSONObject("data")
+    val symbol = data.getString("s")
+    val stream = markPriceStream(symbol.lowercase(Locale.ROOT))
+    require(symbol in symbols && envelope.getString("stream") == stream && data.getString("e") == "markPriceUpdate")
+    val price = data.getString("p").toBigDecimal()
+    val time = data.getLong("E")
+    require(price.signum() > 0 && time > 0)
+    TradingMarkUpdate(symbol, price, time)
+}.getOrNull()
 
 internal fun parseMarketUpdate(
     message: String,

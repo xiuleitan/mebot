@@ -1,6 +1,7 @@
 package com.txl.mebot.data
 
 import android.content.Context
+import com.txl.mebot.MebotApplication
 import com.txl.mebot.data.local.MebotDatabase
 import com.txl.mebot.data.local.DayimaDao
 import com.txl.mebot.data.dayima.DayimaRepository
@@ -14,9 +15,15 @@ import com.txl.mebot.data.schedule.ScheduleCoverRepository
 import com.txl.mebot.data.schedule.ScheduleCoverWorker
 import com.txl.mebot.data.models.AndroidKeystoreCredentialCipher
 import com.txl.mebot.data.trading.FearGreedRepository
+import com.txl.mebot.data.trading.TradingExchangeRates
+import com.txl.mebot.data.trading.TradingOrderMonitor
+import com.txl.mebot.data.trading.TradingOrderWorker
 import com.txl.mebot.data.trading.TradingPerformanceWorker
 import com.txl.mebot.data.trading.TradingRepository
 import com.txl.mebot.data.trading.alerts.ProbeAlertClients
+import com.txl.mebot.data.trading.alerts.TradingAlertAppState
+import com.txl.mebot.data.trading.alerts.TradingAlertNotice
+import com.txl.mebot.data.trading.alerts.TradingAlertNotifications
 import com.txl.mebot.data.trading.alerts.TradingAlertsRepository
 import com.txl.mebot.data.trading.news.TradingNewsRepository
 import com.txl.mebot.data.trading.news.TradingNewsRegistrationWorker
@@ -37,6 +44,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.collectLatest
 
 /** Application 持有一套主库与数据接口，后续 ViewModel 按需使用。 */
 class AppContainer(context: Context) {
@@ -48,10 +57,14 @@ class AppContainer(context: Context) {
             database,
             AndroidKeystoreCredentialCipher("mebot.binance.v1", "mebot:binance:v1"),
             media = media,
+            onProfitStopAlert = { deliverTradingAlert(it) },
         )
     }
     internal val tradingFearGreed by lazy {
         FearGreedRepository(File(appContext.cacheDir, "trading-fear-greed-v1"))
+    }
+    internal val tradingExchangeRates by lazy {
+        TradingExchangeRates(File(appContext.filesDir, "trading-usdt-cny-rate.json"))
     }
     internal val tradingAlerts by lazy {
         val clients = ProbeAlertClients(appContext)
@@ -61,6 +74,20 @@ class AppContainer(context: Context) {
         )
     }
     internal val tradingNews by lazy { TradingNewsRepository(database, tradingAlerts::recentNews) }
+    internal val tradingOrders by lazy {
+        TradingOrderMonitor(database, trading) { scope, fill ->
+            val visibility = (appContext as MebotApplication).tradingAlertVisibility
+            val received = visibility.snapshot()
+            tradingAlerts.claimOrderFill(scope, fill)?.let { notice ->
+                deliverTradingAlert(notice, received)
+            }
+        }
+    }
+
+    private fun deliverTradingAlert(notice: TradingAlertNotice, received: TradingAlertAppState? = null) {
+        val current = (appContext as MebotApplication).tradingAlertVisibility.snapshot()
+        TradingAlertNotifications.deliver(appContext, notice, received ?: current, current, allowBackgroundRinging = true)
+    }
     val dayimaStorage: DayimaDao by lazy { database.dayimaDao() }
     val dayima: DayimaRepository by lazy { DayimaRepository(database) }
     val dayimaAttachments by lazy { com.txl.mebot.data.dayima.DayimaAttachmentRepository(appContext, database, media) }
@@ -138,13 +165,26 @@ class AppContainer(context: Context) {
             try {
                 var previousScope: String? = null
                 trading.performanceAccount.collect { scope ->
-                    if (scope == null) TradingPerformanceWorker.cancel(appContext)
-                    else TradingPerformanceWorker.schedule(appContext, replaceCatchUp = previousScope != null)
+                    if (scope == null) {
+                        TradingPerformanceWorker.cancel(appContext)
+                        TradingOrderWorker.cancel(appContext)
+                    } else {
+                        TradingPerformanceWorker.schedule(appContext, replaceCatchUp = previousScope != null)
+                        TradingOrderWorker.schedule(appContext, replaceCatchUp = previousScope != null)
+                    }
                     previousScope = scope
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) { /* 其他 Bot 的本地维护照常运行。 */ }
+        }
+        applicationScope.launch {
+            trading.performanceAccount.collectLatest { scope ->
+                if (scope != null) coroutineScope {
+                    launch { trading.monitorProfitProtection(scope) }
+                    tradingOrders.listen(scope)
+                }
+            }
         }
         applicationScope.launch {
             try {

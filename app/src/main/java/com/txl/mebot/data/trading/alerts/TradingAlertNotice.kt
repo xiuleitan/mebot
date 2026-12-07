@@ -1,5 +1,6 @@
 package com.txl.mebot.data.trading.alerts
 
+import com.txl.mebot.data.local.MebotDatabase
 import com.txl.mebot.data.local.TradingNewsRecord
 import com.txl.mebot.data.local.TradingPriceAlert
 import com.txl.mebot.data.local.TradingPriceAlertEvent
@@ -7,9 +8,17 @@ import com.txl.mebot.data.trading.PositionAlertChoice
 import com.txl.mebot.data.trading.TRADING_QUOTE_ASSET
 import com.txl.mebot.data.trading.news.TradingPriceAlertNewsChannel
 import com.txl.mebot.data.trading.news.TradingPriceAlertNewsOwnerPrefix
+import com.txl.mebot.data.trading.news.tradingNewsDay
 
-internal data class TradingAlertNotice(val tag: String, val title: String, val headline: String = title)
+internal data class TradingAlertNotice(
+    val tag: String,
+    val title: String,
+    val headline: String = title,
+    val alarmOnFallback: Boolean = false,
+)
 internal const val LegacyPriceAlertDetailSeparator = " · "
+internal const val BinanceOrderAlertDevicePrefix = "binance-orders:"
+internal const val BinanceOrderFillKind = "order_fill"
 
 internal fun TradingPriceAlertEvent.newsRecord(notice: TradingAlertNotice, unread: Boolean) = TradingNewsRecord(
     deviceId = "$TradingPriceAlertNewsOwnerPrefix$deviceId",
@@ -21,6 +30,13 @@ internal fun TradingPriceAlertEvent.newsRecord(notice: TradingAlertNotice, unrea
     noticeClaimed = true,
     unread = unread,
 )
+
+internal suspend fun MebotDatabase.savePriceAlertNews(event: TradingPriceAlertEvent, notice: TradingAlertNotice, now: Long) {
+    val day = tradingNewsDay(now)
+    val news = tradingNews()
+    news.deleteExpiredPriceAlerts(day.start)
+    if (event.triggeredAt in day) news.save(listOf(event.newsRecord(notice, unread = true)))
+}
 
 internal data class ProbeTarget(val price: String, val direction: String)
 
@@ -47,6 +63,8 @@ internal fun TradingPriceAlertEvent.notification(
     val asset = symbol.removeSuffix(TRADING_QUOTE_ASSET)
     val previousDetail = previousHeadline?.substringAfter(LegacyPriceAlertDetailSeparator, "")
     when (kind) {
+        BinanceOrderFillKind -> return TradingAlertNotice(tag, "$asset 挂单已成交")
+        ProfitStopAlertKind -> return TradingAlertNotice(tag, "$asset 请移动止损位", alarmOnFallback = true)
         TradingAlertKind.WINDOW.value -> {
             val detail = probeDetail(message, "[窗口提醒 $ruleId]") ?: previousDetail
             val window = rule?.configuredWindow() ?: detail?.observedWindow()

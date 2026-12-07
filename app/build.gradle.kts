@@ -27,8 +27,8 @@ android {
         applicationId = "com.txl.mebot"
         minSdk = 26
         targetSdk = 36
-        versionCode = 103
-        versionName = "0.21.24"
+        versionCode = 105
+        versionName = "0.21.26"
         val localConfig = Properties().apply {
             rootProject.file("local.properties").takeIf { it.isFile }?.inputStream()?.use { load(it) }
         }

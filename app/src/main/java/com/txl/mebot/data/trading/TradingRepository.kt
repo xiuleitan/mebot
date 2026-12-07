@@ -2,6 +2,7 @@ package com.txl.mebot.data.trading
 
 import android.os.SystemClock
 import androidx.room.withTransaction
+import com.txl.mebot.data.local.ActiveTradingConnectionId
 import com.txl.mebot.data.local.MediaCleanupEntity
 import com.txl.mebot.data.local.MebotDatabase
 import com.txl.mebot.data.local.SHARED_TREND_SYMBOL
@@ -13,6 +14,7 @@ import com.txl.mebot.data.local.TradingFillSync
 import com.txl.mebot.data.local.TradingLine
 import com.txl.mebot.data.local.TradingNote
 import com.txl.mebot.data.local.TradingPerformanceDayRecord
+import com.txl.mebot.data.local.TradingPositionOpening
 import com.txl.mebot.data.local.TradingPositionPlanEntity
 import com.txl.mebot.data.local.TradingTrendEntity
 import com.txl.mebot.data.local.TradingTrendHistoryEntity
@@ -20,6 +22,10 @@ import com.txl.mebot.data.local.TradingWatchedContract
 import com.txl.mebot.data.media.LocalMediaStore
 import com.txl.mebot.data.models.CredentialCipher
 import com.txl.mebot.data.models.EncryptedCredential
+import com.txl.mebot.data.trading.alerts.TradingAlertNotice
+import com.txl.mebot.data.trading.alerts.TradingProfitPosition
+import com.txl.mebot.data.trading.alerts.TradingProfitProtection
+import com.txl.mebot.data.trading.alerts.hasReachedProfitTarget
 import java.io.InputStream
 import java.math.BigDecimal
 import java.security.MessageDigest
@@ -27,35 +33,60 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 private const val SharedNoteSymbol = "*"
+private const val CanceledStopHistoryMillis = 3 * TRADING_DAY_MS
+private const val ProfitProtectionPollMillis = 30_000L
 
 internal class TradingRepository(
     private val database: MebotDatabase,
     private val cipher: CredentialCipher,
     private val api: BinanceTradingApi = BinanceTradingApi(),
     private val media: LocalMediaStore? = null,
+    onProfitStopAlert: (TradingAlertNotice) -> Unit = {},
 ) {
+    private data class AccountPositions(val scope: String, val bySymbol: Map<String, List<TradingPosition>>)
+    private data class MissingInitialStop(val position: TradingPosition, val openedAt: Long, val key: TradingPositionKey)
+    private data class ProfitCheck(val scope: String, val exchangeTime: Long, val elapsedTime: Long)
+
     private val dao get() = database.trading()
     private val accountSync = Mutex()
+    private val syncedHoldings = MutableStateFlow<AccountPositions?>(null)
+    private val profitProtection = TradingProfitProtection(database, onProfitStopAlert)
+    private var lastProfitCheck: ProfitCheck? = null
+    private val profitReplay = Mutex()
+    private val profitRefreshRequests = Channel<Unit>(Channel.CONFLATED)
     private val performanceSync = Mutex()
     private val defaultWatchlist = TradingContract.defaults.mapIndexed { index, contract ->
         TradingWatchedContract(contract.symbol, contract.asset, contract.priceDecimals, Long.MIN_VALUE + index)
     }.associateBy { it.symbol }
+
+    val moveStopRequired get() = profitProtection.moveStopRequired
 
     val watchlist: Flow<List<TradingWatchlistEntry>> = dao.observeWatchedContracts()
         .map { rows ->
@@ -210,6 +241,32 @@ internal class TradingRepository(
     fun closedPositions(contract: TradingContract, limit: Int): Flow<List<TradingClosedPosition>> =
         dao.observeClosedPositions(contract.symbol, limit).distinctUntilChanged()
 
+    val lastAccountClose: Flow<Long?> get() = dao.observeLastAccountClose().distinctUntilChanged()
+
+    fun weeklyOpeningCount(week: LongRange): Flow<Int?> {
+        val historyChanges = database.invalidationTracker.createFlow(
+            "trading_closed_positions", "trading_fills", "trading_fill_sync", "trading_connection",
+        )
+        return combine(historyChanges, syncedHoldings) { _, snapshot ->
+            database.withTransaction {
+                val connection = dao.connection() ?: return@withTransaction null
+                val from = maxOf(week.first, dao.tradingHistoryStart() ?: 0L)
+                val openings = dao.closedPositionOpenings(connection.scope, from, week.last).toMutableSet()
+                val positions = snapshot?.takeIf { it.scope == connection.scope && connection.ciphertext != null }
+                for ((symbol, holdings) in positions?.bySymbol.orEmpty()) {
+                    val coverage = dao.fillSync(connection.scope, symbol) ?: continue
+                    for (position in holdings) {
+                        val opening = findOpeningFill(position, coverage, from) ?: continue
+                        if (opening.time <= week.last) {
+                            openings.add(TradingPositionOpening(symbol, position.positionSide, opening.tradeId))
+                        }
+                    }
+                }
+                openings.size
+            }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+    }
+
     fun closedPositionSummary(contract: TradingContract): Flow<TradingHistorySummary> =
         dao.observeClosedPositionPnl(contract.symbol)
             .map { amounts ->
@@ -228,7 +285,13 @@ internal class TradingRepository(
             .distinctUntilChanged()
             .flowOn(Dispatchers.Default)
 
-    val connectionConfigured: Flow<Boolean> get() = dao.observeConnectionConfigured().distinctUntilChanged()
+    val accountConfiguration: Flow<TradingAccountConfiguration> = dao.observeConnectionStatuses().map { rows ->
+        val byId = rows.associateBy { it.id }
+        val leadScope = byId[TradingAccountKind.LEAD.savedId]?.scope
+        val active = byId[ActiveTradingConnectionId]?.let { accountKind(it.scope, leadScope) }
+        val saved = TradingAccountKind.entries.filterTo(mutableSetOf()) { it == active || it.savedId in byId }
+        TradingAccountConfiguration(active, saved)
+    }.distinctUntilChanged()
 
     fun positionPlans(contract: TradingContract): Flow<Map<TradingPositionKey, TradingPositionPlan>> =
         dao.observePositionPlans(contract.symbol).map { plans ->
@@ -296,7 +359,10 @@ internal class TradingRepository(
             requireNotNull(parsePositionPlanPrice(it)).stripTrailingZeros().toPlainString()
         }
         database.withTransaction {
-            dao.savePositionPlan(positionPlanForWrite(key).copy(stopLoss = stop, takeProfit = target))
+            val saved = positionPlanForWrite(key)
+            val initial = saved.stopLoss ?: stop
+            if (initial != null) dao.keepInitialStop(key.initialPlannedStopKey().emptyPlan().copy(stopLoss = initial))
+            dao.savePositionPlan(saved.copy(stopLoss = stop, takeProfit = target))
         }
     }
 
@@ -334,10 +400,10 @@ internal class TradingRepository(
 
     private suspend fun reasonSnapshots(key: TradingPositionKey, within: LongRange): List<TradingPositionPlanEntity> {
         // A snapshot key records the position update time before its opening fill is known.
-        val prefix = key.positionKey.substringBefore(":fill:") + ":snapshot:"
+        val prefix = key.snapshotPrefix()
         return dao.positionReasonSnapshots(key.scope, key.symbol, prefix).asSequence()
             .mapNotNull { plan ->
-                val time = plan.positionKey.removePrefix(prefix).substringBefore(':').toLongOrNull()
+                val time = plan.snapshotTime(prefix)
                 time?.takeIf { it in within }?.let { it to plan }
             }
             .sortedByDescending { it.first }
@@ -352,6 +418,28 @@ internal class TradingRepository(
     }
 
     suspend fun connected(): Boolean = dao.connection()?.ciphertext != null
+
+    suspend fun orderAccount(expectedScope: String? = null): Pair<String, BinanceTradingApi.Account>? {
+        val connection = dao.connection()?.takeIf {
+            it.ciphertext != null && (expectedScope == null || expectedScope == it.scope)
+        } ?: return null
+        return connection.scope to api.account(readCredentials(connection))
+    }
+
+    suspend fun clearTradingHistory() = accountSync.withLock {
+        performanceSync.withLock {
+            database.withTransaction {
+                val historyStart = maxOf(System.currentTimeMillis() + 1, dao.tradingHistoryStart() ?: 0L)
+                dao.clearTradingFills()
+                dao.clearClosedPositions()
+                dao.clearPositionPlans()
+                database.tradingAlerts().clearProfitAlerts()
+                dao.clearPerformanceDays()
+                dao.clearFillSyncs()
+                dao.saveFillSync(TradingFillSync("", "", historyStart, historyStart, historyPending = false))
+            }
+        }
+    }
 
     val performanceAccount: Flow<String?> get() = dao.observeConnectedScope().distinctUntilChanged()
 
@@ -368,10 +456,11 @@ internal class TradingRepository(
         val scope = connection.scope
         val account = api.account(readCredentials(connection))
         val today = tradingDay(account.serverTime)
+        val historyStart = dao.tradingHistoryStart() ?: 0L
         var days = dao.performanceDays(scope)
         if (days.lastOrNull()?.day != today - 1) {
             val stored = days.associateBy { it.day }
-            val snapshots = account.dailyWalletBalances().filter { tradingDay(it.time) < today }
+            val snapshots = account.dailyWalletBalances().filter { it.time >= historyStart && tradingDay(it.time) < today }
                 .groupBy { tradingDay(it.time) }.mapNotNull { (day, readings) ->
                     val reading = readings.maxBy { it.time }
                     val previous = stored[day]
@@ -560,70 +649,399 @@ internal class TradingRepository(
         if (tick.closed) cacheCandles(listOf(tick.candle))
     }
 
-    suspend fun connect(key: String, secret: String, contract: TradingContract): TradingPositionSnapshot<TradingPositionDetails> =
-        accountSync.withLock { withContext(Dispatchers.IO) { connectAccount(key, secret, contract) } }
-
-    private suspend fun connectAccount(key: String, secret: String, contract: TradingContract): TradingPositionSnapshot<TradingPositionDetails> {
-        val credentials = TradingCredentials(key.trim(), secret.trim())
-        if (!credentials.isValid()) throw TradingException(TradingProblem.INPUT)
-        val account = api.account(credentials)
-        account.verifyReadOnly()
-        val snapshot = account.positions(contract)
-        val scope = MessageDigest.getInstance("SHA-256").digest(credentials.key.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
-        val encrypted = cipher.encrypt(JSONObject().put("key", credentials.key).put("secret", credentials.secret).toString())
-        val previous = dao.fillSync(scope, contract.symbol)
-        val details = describePositions(scope, contract.symbol, snapshot.positions, previous)
-        dao.saveConnection(TradingConnection(scope = scope, ciphertext = encrypted.ciphertext, iv = encrypted.iv))
-        return TradingPositionSnapshot(details, snapshot.openSymbols)
-    }
-
-    suspend fun disconnect() = accountSync.withLock {
-        database.withTransaction {
-            dao.connection()?.let { dao.saveConnection(it.copy(ciphertext = null, iv = null)) }
+    suspend fun connect(
+        key: String,
+        secret: String,
+        contract: TradingContract,
+        kind: TradingAccountKind = TradingAccountKind.PERSONAL,
+    ): TradingPositionSnapshot<TradingPositionDetails> = accountSync.withLock {
+        withContext(Dispatchers.IO) {
+            val credentials = TradingCredentials(key.trim(), secret.trim())
+            if (!credentials.isValid()) throw TradingException(TradingProblem.INPUT)
+            val scope = MessageDigest.getInstance("SHA-256").digest(credentials.key.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            val encrypted = cipher.encrypt(JSONObject().put("key", credentials.key).put("secret", credentials.secret).toString())
+            val connection = TradingConnection(kind.savedId, scope, encrypted.ciphertext, encrypted.iv)
+            verifyAndSelectAccount(kind, connection, credentials, contract)
         }
     }
+
+    suspend fun selectAccount(kind: TradingAccountKind, contract: TradingContract): TradingPositionSnapshot<TradingPositionDetails> =
+        accountSync.withLock {
+            val stored = dao.savedConnection(kind.savedId) ?: throw TradingException(TradingProblem.ACCOUNT_REQUIRED)
+            verifyAndSelectAccount(kind, stored, readCredentials(stored), contract)
+        }
+
+    private suspend fun verifyAndSelectAccount(
+        kind: TradingAccountKind,
+        connection: TradingConnection,
+        credentials: TradingCredentials,
+        contract: TradingContract,
+    ): TradingPositionSnapshot<TradingPositionDetails> {
+        val current = dao.connection()?.takeIf { it.ciphertext != null }
+        val leadScope = dao.savedConnection(TradingAccountKind.LEAD.savedId)?.scope
+        val currentKind = current?.let { accountKind(it.scope, leadScope) }
+        val scope = connection.scope
+        if (dao.savedConnection(kind.other.savedId)?.scope == scope || current?.scope == scope && currentKind != kind) {
+            throw TradingException(TradingProblem.ACCOUNT_KEY_IN_USE)
+        }
+        val account = api.account(credentials)
+        val positions = try {
+            account.verifyReadOnly()
+            val all = account.positionsBySymbol()
+            if (kind == TradingAccountKind.LEAD) verifyLeadOrders(account)
+            all
+        } catch (error: TradingException) {
+            if (kind == TradingAccountKind.LEAD && error.problem == TradingProblem.ACCESS) {
+                throw TradingException(TradingProblem.LEAD_READ_ACCESS)
+            }
+            throw error
+        }
+        val coverage = dao.fillSync(scope, contract.symbol)
+        val details = describePositions(scope, contract.symbol, positions[contract.symbol].orEmpty(), coverage)
+        database.withTransaction {
+            // Keep the legacy active row and preserve its credential when switching account types.
+            if (current != null && currentKind != null && currentKind != kind) {
+                dao.saveConnection(current.copy(id = currentKind.savedId))
+            }
+            dao.saveConnection(connection.copy(id = kind.savedId))
+            dao.saveConnection(connection.copy(id = ActiveTradingConnectionId))
+        }
+        syncedHoldings.value = null
+        lastProfitCheck = null
+        return TradingPositionSnapshot(details, positions.keys)
+    }
+
+    private suspend fun verifyLeadOrders(account: BinanceTradingApi.Account) = coroutineScope {
+        val conditional = async { account.conditionalOrders() }
+        account.openOrders()
+        conditional.await()
+        Unit
+    }
+
+    suspend fun disconnect(kind: TradingAccountKind? = null): Boolean = accountSync.withLock {
+        val wasActive = database.withTransaction {
+            val current = dao.connection()?.takeIf { it.ciphertext != null }
+            val leadScope = dao.savedConnection(TradingAccountKind.LEAD.savedId)?.scope
+            val activeKind = current?.let { accountKind(it.scope, leadScope) }
+            val selected = kind ?: activeKind ?: return@withTransaction false
+            val active = current?.takeIf { activeKind == selected }
+            dao.removeSavedConnection(selected.savedId)
+            if (active != null) dao.saveConnection(active.copy(ciphertext = null, iv = null))
+            active != null
+        }
+        if (wasActive) {
+            syncedHoldings.value = null
+            lastProfitCheck = null
+        }
+        wasActive
+    }
+
+    private fun accountKind(scope: String, leadScope: String?): TradingAccountKind =
+        if (scope == leadScope) TradingAccountKind.LEAD else TradingAccountKind.PERSONAL
 
     suspend fun syncAccount(
         contract: TradingContract,
         onPosition: (List<TradingPositionDetails>) -> Unit,
         onPositionError: (TradingProblem) -> Unit,
         onOpenPositionSymbols: (Set<String>) -> Unit = {},
+        onExitLevels: ((Result<Map<TradingPositionKey, List<TradingExitLevel>>>) -> Unit)? = null,
+        onStopProtection: ((TradingStopProtection) -> Unit)? = null,
+        onPendingOrders: ((List<TradingOpenOrder>) -> Unit)? = null,
     ) = accountSync.withLock {
         val connection = dao.connection()?.takeIf { it.ciphertext != null } ?: return@withLock
         val scope = connection.scope
         val symbol = contract.symbol
-        val account = api.account(readCredentials(connection))
-        val snapshot = try {
-            account.positions(contract)
+        val account = try {
+            api.account(readCredentials(connection))
+        } catch (error: Exception) {
+            onExitLevels?.invoke(Result.failure(TradingException(error.tradingProblem())))
+            onStopProtection?.invoke(TradingStopProtection.UNVERIFIED)
+            onPendingOrders?.invoke(emptyList())
+            throw error
+        }
+        val positionsBySymbol = try {
+            account.positionsBySymbol()
         } catch (error: TradingException) {
             onPositionError(error.problem)
+            onExitLevels?.invoke(Result.failure(error))
+            onStopProtection?.invoke(TradingStopProtection.UNVERIFIED)
             null
         }
-        if (snapshot != null) onOpenPositionSymbols(snapshot.openSymbols)
-        val positions = snapshot?.positions
-        // Enclose the position request between two exchange clock reads. Only use
-        // its balances for replay when the synchronized fills show no trade in that window.
-        val snapshotEnd = if (positions != null) {
-            try {
-                api.serverTime().takeIf { it >= account.serverTime }
-            } catch (_: TradingException) {
-                null
+        if (positionsBySymbol != null) onOpenPositionSymbols(positionsBySymbol.keys)
+        val positions = positionsBySymbol?.let { it[symbol].orEmpty() }
+        coroutineScope {
+            val conditional = if (onPendingOrders != null) async {
+                exchangeResult { account.conditionalOrders(symbol) }
+            } else null
+            val pendingSync = onPendingOrders?.let { publish ->
+                launch {
+                    val plainOrders = exchangeResult { account.openOrders(symbol) }.getOrDefault(emptyList())
+                    publish(plainOrders + conditional?.await()?.getOrNull().orEmpty())
+                }
             }
-        } else null
+            val exitSync = positionsBySymbol?.takeIf { onExitLevels != null || onStopProtection != null }?.let { all ->
+                async {
+                    val selectedPositions = all[symbol].orEmpty()
+                    val selected = conditional?.await()?.map { it.exitLevels(selectedPositions) }
+                        ?: readExitLevels(account, symbol, selectedPositions)
+                    onExitLevels?.invoke(selected.map { levels ->
+                        levels.mapKeys { (position, _) -> position.snapshotKey(scope, symbol) }
+                    })
+                    val bySymbol = all.mapValues { (heldSymbol, holdings) ->
+                        if (heldSymbol == symbol) selected else readExitLevels(account, heldSymbol, holdings)
+                    }
+                    bySymbol
+                }
+            }
+            try {
+                // Only replay against a position snapshot if fills are stable between the exchange clock reads.
+                val snapshotEnd = if (positions != null) {
+                    try { api.serverTime().takeIf { it >= account.serverTime } }
+                    catch (_: TradingException) { null }
+                } else null
+                syncAccountFills(account, scope, symbol, positions, snapshotEnd, onPosition)
+                if (positionsBySymbol != null && snapshotEnd != null) {
+                    syncHeldPositions(account, scope, symbol, positionsBySymbol, snapshotEnd)
+                    syncInitialStops(account, scope, positionsBySymbol)
+                    exitSync?.await()?.let { exits -> reconcileProfitProtection(scope, positionsBySymbol, exits, snapshotEnd) }
+                }
+            } finally {
+                if (exitSync != null) {
+                    val exits = exitSync.await()
+                    onStopProtection?.invoke(stopProtection(positionsBySymbol, exits))
+                }
+                pendingSync?.join()
+            }
+        }
+    }
+
+    suspend fun monitorProfitProtection(scope: String) = coroutineScope {
+        val armed = profitProtection.armed(scope).stateIn(this, SharingStarted.Eagerly, emptyList())
+        launch {
+            armed.map { rules -> rules.mapTo(mutableSetOf()) { it.symbol } }.distinctUntilChanged().collectLatest { symbols ->
+                if (symbols.isEmpty()) return@collectLatest
+                while (isActive) {
+                    val result = exchangeResult {
+                        api.markPrices(symbols).collect { mark ->
+                            if (armed.value.any { it.symbol == mark.symbol && it.hasReachedProfitTarget(mark.price, mark.time) }) {
+                                profitProtection.onMarkPrice(scope, mark.symbol, mark.price, mark.time)
+                            }
+                        }
+                    }
+                    val problem = (result.exceptionOrNull() as? TradingException)?.problem
+                    delay(if (problem == TradingProblem.RATE_LIMIT) 60_000L else 2_000L)
+                }
+            }
+        }
+        var verifyNow = false
+        while (isActive) {
+            val result = exchangeResult { refreshProfitProtection(scope, verifyNow) }
+            val problem = (result.exceptionOrNull() as? TradingException)?.problem
+            verifyNow = if (problem == TradingProblem.RATE_LIMIT) {
+                delay(60_000L)
+                true
+            } else {
+                withTimeoutOrNull(ProfitProtectionPollMillis) { profitRefreshRequests.receive() } != null
+            }
+        }
+    }
+
+    fun requestProfitProtectionRefresh() {
+        profitRefreshRequests.trySend(Unit)
+    }
+
+    suspend fun refreshProfitProtection(expectedScope: String? = null, verifyNow: Boolean = false) {
+        val check = accountSync.withLock {
+            val connection = dao.connection()?.takeIf {
+                it.ciphertext != null && (expectedScope == null || it.scope == expectedScope)
+            } ?: return@withLock null
+            val scope = connection.scope
+            lastProfitCheck?.takeUnless { verifyNow }?.takeIf {
+                it.scope == scope && SystemClock.elapsedRealtime() - it.elapsedTime < ProfitProtectionPollMillis
+            }?.let { return@withLock it }
+            val account = api.account(readCredentials(connection))
+            val positions = account.positionsBySymbol()
+            val snapshotEnd = if (positions.isEmpty()) account.serverTime else api.serverTime()
+            if (snapshotEnd < account.serverTime) return@withLock null
+            syncHeldPositions(account, scope, null, positions, snapshotEnd)
+            syncInitialStops(account, scope, positions)
+            val exits = positions.mapValues { (symbol, holdings) -> readExitLevels(account, symbol, holdings) }
+            reconcileProfitProtection(scope, positions, exits, snapshotEnd)
+            lastProfitCheck
+        } ?: return
+        recoverProfitCrossings(check)
+    }
+
+    private suspend fun recoverProfitCrossings(check: ProfitCheck) = profitReplay.withLock {
+        val now = check.exchangeTime + SystemClock.elapsedRealtime() - check.elapsedTime
+        val minute = 60_000L
+        val lastClosed = now - now % minute - 1
+        for ((symbol, rules) in profitProtection.armed(check.scope).first().groupBy { it.symbol }) {
+            // Only replay full minutes that began after the target was armed.
+            val armedAt = rules.minOf { it.createdAt }
+            val firstMinute = (armedAt + minute - 1) / minute * minute
+            var from = maxOf(firstMinute, (profitProtection.markReplayThrough(check.scope, symbol) ?: 0L) + 1)
+            while (from <= lastClosed) {
+                val through = minOf(lastClosed, from + 1_000 * minute - 1)
+                val bars = api.markPriceMinutes(symbol, from, through)
+                if (bars.isEmpty() || !profitProtection.replayMarkPrices(check.scope, symbol, bars)) break
+                from = bars.last().closeTime + 1
+            }
+        }
+    }
+
+    private suspend fun reconcileProfitProtection(
+        scope: String,
+        positions: Map<String, List<TradingPosition>>,
+        exitLevels: Map<String, Result<Map<TradingPosition, List<TradingExitLevel>>>>,
+        at: Long,
+    ) {
+        val holdings = positions.flatMap { (symbol, positionsForSymbol) ->
+            val coverage = dao.fillSync(scope, symbol)?.takeUnless { it.historyPending }
+            val exits = exitLevels[symbol]?.getOrNull()
+            positionsForSymbol.map { position ->
+                val opening = coverage?.let { findOpeningFill(position, it) }
+                val key = opening?.let { openingPlanKey(scope, symbol, position.positionSide, position.side, it.tradeId) }
+                val initialStop = key?.let {
+                    initialStopPlanKeys(it, position.snapshotKey(scope, symbol)).firstNotNullOfOrNull { plan ->
+                        dao.positionPlan(scope, symbol, plan.positionKey)?.stopLoss
+                    }
+                }
+                val stops = exits?.get(position).orEmpty().filter { it.kind == TradingExitKind.STOP_LOSS }
+                    .map { it.price }.toSet().takeIf { exits != null }
+                TradingProfitPosition(symbol, position, key, initialStop, stops)
+            }
+        }
+        profitProtection.reconcile(scope, holdings, at)
+        lastProfitCheck = ProfitCheck(scope, at, SystemClock.elapsedRealtime())
+    }
+
+    suspend fun syncInitialStops(
+        account: BinanceTradingApi.Account,
+        scope: String,
+        positions: Map<String, List<TradingPosition>>,
+    ) {
+        val since = account.serverTime - CanceledStopHistoryMillis
+        for ((symbol, holdings) in positions) {
+            val coverage = dao.fillSync(scope, symbol)?.takeUnless { it.historyPending } ?: continue
+            val missing = holdings.mapNotNull { position ->
+                val opening = findOpeningFill(position, coverage, since) ?: return@mapNotNull null
+                val key = openingPlanKey(scope, symbol, position.positionSide, position.side, opening.tradeId)
+                    .initialBinanceStopKey()
+                if (opening.time > account.serverTime || dao.positionPlan(scope, symbol, key.positionKey) != null) {
+                    return@mapNotNull null
+                }
+                MissingInitialStop(position, opening.time, key)
+            }
+            if (missing.isEmpty()) continue
+            val period = missing.minOf { it.openedAt }..account.serverTime
+            val stops = exchangeResult { account.historicalStops(symbol, period) }.getOrNull() ?: continue
+            if (stops.isEmpty()) continue
+            database.withTransaction {
+                val connection = dao.connection()
+                if (connection?.scope != scope || connection.ciphertext == null) return@withTransaction
+                val historyStart = dao.tradingHistoryStart() ?: 0L
+                for ((position, openedAt, key) in missing) {
+                    if (openedAt < historyStart) continue
+                    val price = stops.firstOrNull {
+                        it.createdAt >= openedAt && it.order.matchesClosingSide(position)
+                    }?.order?.price ?: continue
+                    dao.keepInitialStop(key.emptyPlan().copy(stopLoss = price))
+                }
+            }
+        }
+    }
+
+    suspend fun syncCloseHistory(scope: String, symbol: String, through: Long): Boolean = accountSync.withLock {
+        val historyStart = dao.tradingHistoryStart() ?: 0L
+        if (through < historyStart) return@withLock true
+        val previous = dao.fillSync(scope, symbol)
+        if (previous != null && previous.fromTime >= historyStart && previous.throughTime >= through && !previous.historyPending) {
+            return@withLock true
+        }
+        val (_, account) = orderAccount(scope) ?: return@withLock false
+        val positions = account.positionsBySymbol()[symbol].orEmpty()
+        val snapshotEnd = api.serverTime()
+        if (snapshotEnd < account.serverTime || snapshotEnd < through) return@withLock false
+        syncAccountFills(account, scope, symbol, positions, snapshotEnd, onPosition = null)
+        dao.fillSync(scope, symbol)?.let { it.throughTime >= through && !it.historyPending } == true
+    }
+
+    private suspend fun syncHeldPositions(
+        account: BinanceTradingApi.Account,
+        scope: String,
+        selectedSymbol: String?,
+        positions: Map<String, List<TradingPosition>>,
+        snapshotEnd: Long,
+    ) {
+        val from = maxOf(oldestTradeTime(snapshotEnd), dao.tradingHistoryStart() ?: 0L)
+        for ((symbol, holdings) in positions) {
+            if (symbol == selectedSymbol) continue
+            val latestChange = holdings.maxOf { it.updatedAt }
+            if (latestChange !in from..snapshotEnd) continue
+            val saved = dao.fillSync(scope, symbol)
+            val earlier = syncedHoldings.value?.takeIf { it.scope == scope }?.bySymbol?.get(symbol).orEmpty()
+            val closedSide = earlier.any { old -> holdings.none { it.positionSide == old.positionSide } }
+            if (saved != null && !saved.historyPending && saved.throughTime >= latestChange && !closedSide) {
+                rememberSyncedHoldings(scope, symbol, holdings)
+            } else {
+                val sync = exchangeResult { syncAccountFills(account, scope, symbol, holdings, snapshotEnd, onPosition = null) }
+                val failure = sync.exceptionOrNull() as? TradingException
+                if (failure?.problem == TradingProblem.RATE_LIMIT) break
+            }
+        }
+    }
+
+    private fun rememberSyncedHoldings(scope: String, symbol: String, holdings: List<TradingPosition>) {
+        val previous = syncedHoldings.value?.takeIf { it.scope == scope }?.bySymbol.orEmpty()
+        val updated = if (holdings.isEmpty()) previous - symbol else previous + (symbol to holdings)
+        syncedHoldings.value = AccountPositions(scope, updated)
+    }
+
+    private suspend fun readExitLevels(
+        account: BinanceTradingApi.Account, symbol: String, positions: List<TradingPosition>,
+    ): Result<Map<TradingPosition, List<TradingExitLevel>>> = exchangeResult { account.exitLevels(symbol, positions) }
+
+    private fun stopProtection(
+        positionsBySymbol: Map<String, List<TradingPosition>>,
+        exitLevels: Map<String, Result<Map<TradingPosition, List<TradingExitLevel>>>>,
+    ): TradingStopProtection {
+        var status = TradingStopProtection.CLEAR
+        for ((symbol, positions) in positionsBySymbol) {
+            val levels = exitLevels[symbol]?.getOrNull()
+            if (levels == null) status = TradingStopProtection.UNVERIFIED
+            else if (positions.any { position -> levels[position].orEmpty().none { it.kind == TradingExitKind.STOP_LOSS } }) {
+                return TradingStopProtection.MISSING_STOP
+            }
+        }
+        return status
+    }
+
+    private suspend fun syncAccountFills(
+        account: BinanceTradingApi.Account,
+        scope: String,
+        symbol: String,
+        positions: List<TradingPosition>?,
+        snapshotEnd: Long?,
+        onPosition: ((List<TradingPositionDetails>) -> Unit)?,
+    ) {
         val stop = snapshotEnd ?: account.serverTime
-        val oldest = oldestTradeTime(stop)
-        val previous = dao.fillSync(scope, symbol)?.takeIf { it.throughTime in (oldest - 1)..stop }
+        val historyStart = dao.tradingHistoryStart() ?: 0L
+        val oldest = maxOf(oldestTradeTime(stop), historyStart)
+        val previous = dao.fillSync(scope, symbol)?.takeIf {
+            it.fromTime >= historyStart && it.throughTime in (oldest - 1)..stop
+        }
         val coverageStart = previous?.fromTime ?: oldest
         var coverage = previous
         var from = previous?.let { maxOf(oldest, it.fromTime, it.throughTime - 60_000) } ?: oldest
         try {
             if (previous == null && positions != null) {
-                onPosition(describePositions(scope, symbol, positions, null))
+                onPosition?.invoke(describePositions(scope, symbol, positions, null))
             }
             while (from <= stop) {
                 val to = minOf(stop, from + TRADE_WINDOW_MS - 1)
-                loadTradeWindow(account, scope, contract, from, to)
+                loadTradeWindow(account, scope, symbol, from, to)
                 coverage = database.withTransaction {
                     val saved = dao.fillSync(scope, symbol)
                     // An overlap scan may finish before an already committed checkpoint.
@@ -637,13 +1055,17 @@ internal class TradingRepository(
             }
             val synced = coverage
             if (positions != null && synced != null && snapshotEnd != null && synced.throughTime == snapshotEnd &&
-                synced.historyPending && positions.none { it.updatedAt > snapshotEnd }
+                positions.none { it.updatedAt > snapshotEnd }
             ) {
-                archiveClosedPositions(synced, account.serverTime, positions)
+                if (synced.historyPending) archiveClosedPositions(synced, account.serverTime, positions)
+                if (!synced.historyPending || dao.fillSync(scope, symbol)?.historyPending == false) {
+                    // Advance a symbol's snapshot once its completed positions have been archived.
+                    rememberSyncedHoldings(scope, symbol, positions)
+                }
             }
         } finally {
             if (positions != null && currentCoroutineContext().isActive) {
-                onPosition(describePositions(scope, symbol, positions, coverage))
+                onPosition?.invoke(describePositions(scope, symbol, positions, coverage))
             }
         }
     }
@@ -682,6 +1104,17 @@ internal class TradingRepository(
         }
     }
 
+    private suspend fun findOpeningFill(
+        position: TradingPosition,
+        sync: TradingFillSync,
+        earliest: Long = sync.fromTime,
+    ): TradingFill? {
+        val from = maxOf(earliest, sync.fromTime)
+        if (position.updatedAt !in from..sync.throughTime) return null
+        val fills = dao.positionFills(sync.scope, sync.symbol, position.positionSide, from, position.updatedAt)
+        return openingPositionFill(position, fills)
+    }
+
     private suspend fun describePositions(
         scope: String,
         symbol: String,
@@ -689,13 +1122,8 @@ internal class TradingRepository(
         sync: TradingFillSync?,
     ): List<TradingPositionDetails> = withContext(Dispatchers.Default) {
         positions.map { position ->
-            val opening = if (sync != null && position.updatedAt in sync.fromTime..sync.throughTime) {
-                openingPositionFill(
-                    position, dao.positionFills(scope, symbol, position.positionSide, sync.fromTime, position.updatedAt),
-                )
-            } else null
-            val side = "${position.positionSide}:${position.side}"
-            val snapshot = TradingPositionKey(scope, "$side:snapshot:${position.updatedAt}:${position.entryPrice}:${position.quantity}", symbol)
+            val opening = sync?.let { findOpeningFill(position, it) }
+            val snapshot = position.snapshotKey(scope, symbol)
             val key = opening?.let { openingPlanKey(scope, symbol, position.positionSide, position.side, it.tradeId) } ?: snapshot
             if (opening != null) {
                 database.withTransaction {
@@ -707,6 +1135,7 @@ internal class TradingRepository(
                         (plan ?: key.emptyPlan()).copy(openingReason = reasons.opening, closingReason = reasons.closing)
                     }
                     if (updated != null && updated != saved) dao.savePositionPlan(updated)
+                    keepInitialPlannedStop(key, opening.time..position.updatedAt)
                     // Only a new edit to a provisional snapshot can supersede the linked reasons.
                     clearSnapshotReasons(key, snapshots)
                 }
@@ -717,19 +1146,29 @@ internal class TradingRepository(
         }
     }
 
-    private suspend fun loadTradeWindow(account: BinanceTradingApi.Account, scope: String, contract: TradingContract, from: Long, to: Long) {
-        val items = account.fills(scope, contract, from, to)
+    private suspend fun keepInitialPlannedStop(key: TradingPositionKey, positionTime: LongRange) {
+        val initialKey = key.initialPlannedStopKey()
+        if (dao.positionPlan(key.scope, key.symbol, initialKey.positionKey) != null) return
+        val prefix = key.snapshotPrefix()
+        val first = dao.initialPlannedStopSnapshots(key.scope, key.symbol, prefix)
+            .mapNotNull { plan -> plan.snapshotTime(prefix)?.takeIf { it in positionTime }?.let { it to plan } }
+            .minByOrNull { it.first }?.second ?: return
+        dao.keepInitialStop(first.copy(positionKey = initialKey.positionKey))
+    }
+
+    private suspend fun loadTradeWindow(account: BinanceTradingApi.Account, scope: String, symbol: String, from: Long, to: Long) {
+        val items = account.fills(scope, symbol, from, to)
         if (items.size < TRADE_PAGE) {
             if (items.isNotEmpty()) database.withTransaction {
-                if (dao.storeFills(items).any { it != -1L }) dao.requestHistoryReplay(scope, contract.symbol)
+                if (dao.storeFills(items).any { it != -1L }) dao.requestHistoryReplay(scope, symbol)
             }
             return
         }
         // A full response can be truncated. Bisect until every execution in the range is covered.
         if (from == to) throw TradingException(TradingProblem.RESPONSE)
         val middle = from + (to - from) / 2
-        loadTradeWindow(account, scope, contract, from, middle)
-        loadTradeWindow(account, scope, contract, middle + 1, to)
+        loadTradeWindow(account, scope, symbol, from, middle)
+        loadTradeWindow(account, scope, symbol, middle + 1, to)
     }
 
     suspend fun saveReason(fill: TradingFill, reason: String) {
@@ -779,6 +1218,14 @@ private fun openingPlanKey(scope: String, symbol: String, positionSide: String, 
 
 private fun TradingClosedPosition.closingPlanKey(): TradingPositionKey =
     TradingPositionKey(scope, "$positionSide:close:$closingTradeId", symbol)
+
+private fun TradingPosition.snapshotKey(scope: String, symbol: String): TradingPositionKey =
+    TradingPositionKey(scope, "$positionSide:$side:snapshot:$updatedAt:$entryPrice:$quantity", symbol)
+
+private fun TradingPositionKey.snapshotPrefix(): String = positionKey.substringBefore(":fill:") + ":snapshot:"
+
+private fun TradingPositionPlanEntity.snapshotTime(prefix: String): Long? =
+    positionKey.removePrefix(prefix).substringBefore(':').toLongOrNull()
 
 private fun TradingPositionPlanEntity.toPlan(): TradingPositionPlan =
     TradingPositionPlan(stopLoss, takeProfit, TradingPositionReasons(openingReason, closingReason))

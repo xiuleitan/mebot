@@ -17,19 +17,26 @@ import com.txl.mebot.data.trading.alerts.TradingAlertsRepository
 import com.txl.mebot.data.trading.alerts.newsRecord
 import com.txl.mebot.data.trading.alerts.notification
 import com.txl.mebot.data.trading.alerts.tradingAlertEvent
+import com.txl.mebot.data.trading.news.RecentNewsWindowMillis
 import com.txl.mebot.data.trading.news.TradingNewsBatch
 import com.txl.mebot.data.trading.news.TradingNewsChannel
 import com.txl.mebot.data.trading.news.TradingNewsNotifications
 import com.txl.mebot.data.trading.news.TradingNewsPush
 import com.txl.mebot.data.trading.news.TradingNewsRepository
 import com.txl.mebot.data.trading.news.TradingNewsStory
+import com.txl.mebot.data.trading.news.recentMessageStatus
 import com.txl.mebot.data.trading.news.tradingNewsDay
 import com.txl.mebot.data.trading.news.tradingNewsPush
 import java.io.DataInputStream
 import java.time.Instant
 import java.time.ZoneId
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -138,13 +145,37 @@ class TradingNewsTest {
             }
 
             val tomorrow = tradingNewsDay(day.nextStart)
+            val late = window.copy(eventId = 5L, triggeredAt = tomorrow.start - 60_000L)
+            db.tradingAlerts().recordEvent(late)
+            db.tradingAlerts().recordEvent(late.copy(deviceId = "another-device", triggeredAt = tomorrow.start + 1L))
             news.refreshPriceAlerts(tomorrow)
             assertEquals(listOf(ordinary), news.history(tomorrow).first())
             assertEquals(listOf(ordinary), news.latest(tomorrow).first())
             assertEquals(listOf(ordinary.id), news.history(day).first().map { it.id })
-            assertEquals(setOf(window, target, expired, legacy), alerts.events("BTCUSDT").first().toSet())
+            assertEquals(setOf(window, target, expired, legacy, late), alerts.events("BTCUSDT").first().toSet())
+            assertEquals(listOf(late.triggeredAt), news.messageTimes(tomorrow.start - RecentNewsWindowMillis).first())
         } finally {
             db.close()
+        }
+    }
+
+    @Test
+    fun theRecentMessageBadgeExpiresAtFourHoursAndReturnsForTheNextMessage() = runBlocking<Unit> {
+        var time = now
+        val expiresAt = time + 100L
+        val messages = MutableStateFlow(listOf(expiresAt - RecentNewsWindowMillis))
+        val changes = Channel<Boolean>(Channel.UNLIMITED)
+        val listener = launch { messages.recentMessageStatus { time }.collect { changes.send(it) } }
+        try {
+            withTimeout(3_000L) {
+                assertTrue(changes.receive())
+                time = expiresAt
+                assertFalse(changes.receive())
+                messages.value = messages.value + time
+                assertTrue(changes.receive())
+            }
+        } finally {
+            listener.cancelAndJoin()
         }
     }
 

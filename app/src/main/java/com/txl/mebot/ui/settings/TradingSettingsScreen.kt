@@ -30,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -54,12 +55,15 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.txl.mebot.BuildConfig
 import com.txl.mebot.R
+import com.txl.mebot.data.trading.TradingAccountKind
 import com.txl.mebot.data.trading.alerts.ProbeAlertException
 import com.txl.mebot.data.trading.alerts.TradingAlertVibrationPreferences
 import com.txl.mebot.data.trading.alerts.TradingAlertsRepository
 import com.txl.mebot.ui.common.hapticAction
 import com.txl.mebot.ui.common.hapticChange
 import com.txl.mebot.ui.trading.TradingConnectionDialog
+import com.txl.mebot.ui.trading.TradingIdleReturnPreferences
+import com.txl.mebot.ui.trading.connectionLabel
 import com.txl.mebot.ui.trading.rememberTradingViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -72,20 +76,20 @@ internal fun TradingSettingsScreen(onBack: () -> Unit) {
     val loadFailed = configuration?.isFailure == true
     val alertEndpoint by model.priceAlerts.endpoint.collectAsStateWithLifecycle(initialValue = null)
     val context = LocalContext.current
+    val idleReturn = remember(context) { TradingIdleReturnPreferences(context) }
+    var idleReturnMinutes by remember(idleReturn) { mutableIntStateOf(idleReturn.intervalMinutes) }
+    var editIdleReturn by rememberSaveable { mutableStateOf(false) }
     val vibrationPreferences = remember(context) { TradingAlertVibrationPreferences(context) }
     var vibrationEnabled by remember(vibrationPreferences) { mutableStateOf(vibrationPreferences.enabled) }
-    var showConnection by remember { mutableStateOf(false) }
+    var editingAccount by remember { mutableStateOf<TradingAccountKind?>(null) }
     var showAlertConnection by rememberSaveable { mutableStateOf(false) }
+    var showClearHistory by rememberSaveable { mutableStateOf(false) }
+    var clearingHistory by remember { mutableStateOf(false) }
+    var historyCleared by rememberSaveable { mutableStateOf(false) }
+    var clearHistoryFailed by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val colors = settingsColors()
     val title = stringResource(R.string.trading_title)
-    val status = stringResource(
-        when {
-            loadFailed -> R.string.trading_binance_configuration_failed
-            configured == true -> R.string.trading_binance_configured
-            configured == false -> R.string.trading_binance_disconnected
-            else -> R.string.trading_binance_configuration_loading
-        },
-    )
 
     Column(
         Modifier.fillMaxSize()
@@ -122,12 +126,26 @@ internal fun TradingSettingsScreen(onBack: () -> Unit) {
                 lineHeight = 40.sp,
                 fontWeight = FontWeight.Bold,
             )
+            TradingAccountKind.entries.forEach { kind ->
+                val status = when {
+                    loadFailed -> R.string.trading_binance_configuration_failed
+                    configured == null -> R.string.trading_binance_configuration_loading
+                    configured.active == kind -> R.string.trading_binance_active
+                    kind in configured.saved -> R.string.trading_binance_configured
+                    else -> R.string.trading_binance_unconfigured
+                }
+                TradingSettingsItem(
+                    title = stringResource(kind.connectionLabel),
+                    detail = stringResource(status),
+                    enabled = configured != null,
+                    error = loadFailed,
+                    onClick = { editingAccount = kind },
+                )
+            }
             TradingSettingsItem(
-                title = stringResource(R.string.trading_binance_connection),
-                detail = status,
-                enabled = configured != null,
-                error = loadFailed,
-                onClick = { showConnection = true },
+                title = stringResource(R.string.trading_idle_return_title),
+                detail = stringResource(R.string.trading_idle_return_summary, idleReturnDuration(idleReturnMinutes)),
+                onClick = { editIdleReturn = true },
             )
             TradingSettingsItem(
                 title = stringResource(R.string.trading_alert_connection),
@@ -141,11 +159,34 @@ internal fun TradingSettingsScreen(onBack: () -> Unit) {
                 vibrationPreferences.enabled = enabled
                 vibrationEnabled = enabled
             }
+            TradingSettingsItem(
+                title = stringResource(R.string.trading_history_clear),
+                detail = stringResource(
+                    if (historyCleared) R.string.trading_history_cleared else R.string.trading_history_clear_detail,
+                ),
+                onClick = { clearHistoryFailed = false; showClearHistory = true },
+            )
         }
     }
 
-    if (showConnection && configured != null) {
-        TradingConnectionDialog(configured, onDismiss = { showConnection = false }, model)
+    editingAccount?.let { kind ->
+        if (configured != null) {
+            TradingConnectionDialog(
+                kind, saved = kind in configured.saved, active = configured.active == kind,
+                onDismiss = { editingAccount = null }, model = model,
+            )
+        }
+    }
+    if (editIdleReturn) {
+        TradingIdleReturnDialog(
+            currentMinutes = idleReturnMinutes,
+            onDismiss = { editIdleReturn = false },
+            onSave = { minutes ->
+                idleReturn.intervalMinutes = minutes
+                idleReturnMinutes = minutes
+                editIdleReturn = false
+            },
+        )
     }
     if (showAlertConnection) {
         TradingAlertConnectionDialog(
@@ -154,6 +195,93 @@ internal fun TradingSettingsScreen(onBack: () -> Unit) {
             onDismiss = { showAlertConnection = false },
         )
     }
+    if (showClearHistory) {
+        AlertDialog(
+            onDismissRequest = { if (!clearingHistory) showClearHistory = false },
+            title = { Text(stringResource(R.string.trading_history_clear_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.trading_history_clear_description))
+                    if (clearHistoryFailed) {
+                        Text(stringResource(R.string.trading_history_clear_failed), color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearHistory = false }, enabled = !clearingHistory) {
+                    Text(stringResource(android.R.string.cancel))
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !clearingHistory,
+                    onClick = hapticAction {
+                        if (clearingHistory) return@hapticAction
+                        clearingHistory = true
+                        clearHistoryFailed = false
+                        scope.launch {
+                            try {
+                                if (model.clearTradingHistory()) {
+                                    historyCleared = true
+                                    showClearHistory = false
+                                } else clearHistoryFailed = true
+                            } finally {
+                                clearingHistory = false
+                            }
+                        }
+                    },
+                ) {
+                    Text(
+                        stringResource(if (clearingHistory) R.string.trading_history_clearing else R.string.trading_history_clear),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun idleReturnDuration(minutes: Int): String = when {
+    minutes < 60 -> stringResource(R.string.trading_idle_duration_minutes, minutes)
+    minutes % 60 == 0 -> stringResource(R.string.trading_idle_duration_hours, minutes / 60)
+    else -> stringResource(R.string.trading_idle_duration_hours_minutes, minutes / 60, minutes % 60)
+}
+
+@Composable
+private fun TradingIdleReturnDialog(currentMinutes: Int, onDismiss: () -> Unit, onSave: (Int) -> Unit) {
+    var text by rememberSaveable(currentMinutes) { mutableStateOf(currentMinutes.toString()) }
+    val interval = text.toIntOrNull()?.takeIf { it > 0 }
+    val invalid = text.isNotEmpty() && interval == null
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.trading_idle_return_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(stringResource(R.string.trading_idle_return_explanation))
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it.trim() },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.trading_idle_return_interval_label)) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    isError = invalid,
+                    supportingText = if (invalid) {
+                        { Text(stringResource(R.string.trading_idle_return_invalid)) }
+                    } else null,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = interval != null, onClick = hapticAction { interval?.let(onSave) }) {
+                Text(stringResource(R.string.trading_trend_save))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(android.R.string.cancel)) }
+        },
+    )
 }
 
 @Composable

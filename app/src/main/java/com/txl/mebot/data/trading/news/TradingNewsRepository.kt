@@ -30,12 +30,13 @@ internal class TradingNewsRepository(
 
     fun hasUnread(day: TradingNewsDay) = dao.observeHasUnread(TradingNewsPageSize, day.start, day.nextStart).distinctUntilChanged()
 
+    fun messageTimes(after: Long) = dao.observeMessageTimes(after).distinctUntilChanged()
+
     suspend fun markOpened(day: TradingNewsDay = tradingNewsDay()): Set<String> = database.withTransaction {
-        val deviceId = alerts.connection()?.deviceId ?: return@withTransaction emptySet()
-        val unread = dao.historyForDevice(deviceId, TradingNewsPageSize, day.start, day.nextStart)
+        val unread = dao.activeHistory(TradingNewsPageSize, day.start, day.nextStart)
             .filter { it.unread }
             .mapTo(mutableSetOf()) { it.story().key }
-        if (unread.isNotEmpty()) dao.markRead(deviceId)
+        if (unread.isNotEmpty()) dao.markRead()
         unread
     }
 

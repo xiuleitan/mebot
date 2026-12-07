@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.os.Build
 import android.os.IBinder
@@ -15,6 +16,7 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import com.txl.mebot.MainActivity
 import com.txl.mebot.MebotApplication
@@ -61,7 +63,7 @@ class TradingAlertRingingService : Service() {
                 TradingAlertNotifications.ringing(this, notice, stop),
                 if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0)
         } catch (_: RuntimeException) {
-            TradingAlertNotifications.notice(this, notice)
+            TradingAlertNotifications.fallback(this, notice)
             finish()
             return START_NOT_STICKY
         }
@@ -129,6 +131,7 @@ class TradingAlertRingingService : Service() {
         private const val Stop = "com.txl.mebot.STOP_TRADING_ALERT"
         private const val NoticeTag = "tag"
         private const val NoticeTitle = "title"
+        private const val NoticeAlarmOnFallback = "alarm_on_fallback"
         private const val AppResumes = "app_resumes"
         private const val AppVisible = "app_visible"
 
@@ -136,19 +139,40 @@ class TradingAlertRingingService : Service() {
             Intent(context, TradingAlertRingingService::class.java)
                 .putExtra(NoticeTag, notice.tag)
                 .putExtra(NoticeTitle, notice.title)
+                .putExtra(NoticeAlarmOnFallback, notice.alarmOnFallback)
                 .putExtra(AppResumes, received.resumes)
                 .putExtra(AppVisible, received.visible)
 
         private fun Intent.notice(): TradingAlertNotice? {
             val tag = getStringExtra(NoticeTag) ?: return null
             val title = getStringExtra(NoticeTitle) ?: return null
-            return TradingAlertNotice(tag, title)
+            return TradingAlertNotice(tag, title, alarmOnFallback = getBooleanExtra(NoticeAlarmOnFallback, false))
         }
     }
 }
 
 internal object TradingAlertNotifications {
     private const val Channel = "trading_price_alerts"
+    private const val ProfitStopAlarmChannel = "trading_move_stop_alarm"
+
+    fun deliver(
+        context: Context,
+        notice: TradingAlertNotice,
+        received: TradingAlertAppState,
+        current: TradingAlertAppState,
+        allowBackgroundRinging: Boolean,
+    ) {
+        if (!canNotify(context)) return
+        if (received.acknowledgedBy(current) || !current.visible && !allowBackgroundRinging) {
+            notice(context, notice)
+            return
+        }
+        try {
+            ContextCompat.startForegroundService(context, TradingAlertRingingService.intent(context, notice, received))
+        } catch (_: RuntimeException) {
+            fallback(context, notice)
+        }
+    }
 
     fun canNotify(context: Context): Boolean {
         val system = context.getSystemService(NotificationManager::class.java)
@@ -172,11 +196,27 @@ internal object TradingAlertNotifications {
         context.getSystemService(NotificationManager::class.java).notify(notice.tag, 61302, notification)
     }
 
-    private fun builder(context: Context, notice: TradingAlertNotice): NotificationCompat.Builder {
+    fun fallback(context: Context, notice: TradingAlertNotice) {
+        if (!notice.alarmOnFallback) {
+            notice(context, notice)
+            return
+        }
+        if (!canNotify(context)) return
+        val system = context.getSystemService(NotificationManager::class.java)
+        val audio = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build()
+        system.createNotificationChannel(NotificationChannel(ProfitStopAlarmChannel, "移动止损提醒", NotificationManager.IMPORTANCE_HIGH).apply {
+            setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM), audio)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+        })
+        val notification = builder(context, notice, ProfitStopAlarmChannel).setSilent(false).setAutoCancel(true).build()
+        system.notify(notice.tag, 61302, notification)
+    }
+
+    private fun builder(context: Context, notice: TradingAlertNotice, channel: String = Channel): NotificationCompat.Builder {
         val open = PendingIntent.getActivity(context, 61303,
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        return NotificationCompat.Builder(context, Channel)
+        return NotificationCompat.Builder(context, channel)
             .setSmallIcon(R.drawable.ic_alarm).setContentTitle(notice.title)
             .setCategory(NotificationCompat.CATEGORY_ALARM).setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setContentIntent(open).setOnlyAlertOnce(true).setSilent(true)

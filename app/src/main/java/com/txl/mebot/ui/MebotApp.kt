@@ -87,6 +87,8 @@ fun MebotApp(
     onSubscriptionReminderConsumed: () -> Unit = {},
     appearanceModel: AppearanceViewModel? = null,
     onTradingSystemBarsChanged: (Boolean) -> Unit = {},
+    tradingIdleIntervalExpired: Boolean = false,
+    onTradingIdleIntervalHandled: () -> Unit = {},
 ) {
     var archiveQuery by rememberSaveable { mutableStateOf<String?>(null) }
     var destination by rememberSaveable { mutableStateOf(BotDestination.Home) }
@@ -94,10 +96,21 @@ fun MebotApp(
     var closeDrawerRequest by rememberSaveable { mutableStateOf(0L) }
     val tradingBackEvents = remember(destination) { Channel<Unit>(Channel.BUFFERED) }
     val pageStateHolder = rememberSaveableStateHolder()
-    SideEffect { onTradingSystemBarsChanged(destination == BotDestination.Trading) }
+    val returnHomeFromTrading = tradingIdleIntervalExpired && destination == BotDestination.Trading
+    val visibleDestination = if (returnHomeFromTrading) BotDestination.Home else destination
+    SideEffect {
+        if (tradingIdleIntervalExpired) {
+            if (destination == BotDestination.Trading) {
+                closeDrawerRequest++
+                destination = BotDestination.Home
+            }
+            onTradingIdleIntervalHandled()
+        }
+        onTradingSystemBarsChanged(visibleDestination == BotDestination.Trading)
+    }
     val schedulePalette = scheduleColors()
     val settingsPalette = settingsColors()
-    val navigation = updateTransition(destination, label = "bot_page")
+    val navigation = updateTransition(visibleDestination, label = "bot_page")
     val returnFromSettings: () -> Unit = { destination = settingsParent }
 
     LaunchedEffect(pendingHomeEvent) {
@@ -121,7 +134,7 @@ fun MebotApp(
         }
     }
 
-    BackHandler(enabled = destination != BotDestination.Home) {
+    BackHandler(enabled = visibleDestination != BotDestination.Home) {
         if (destination == BotDestination.Trading) {
             tradingBackEvents.trySend(Unit)
             return@BackHandler
@@ -135,7 +148,7 @@ fun MebotApp(
 
     Surface(
         modifier = Modifier.fillMaxSize(),
-        color = when (destination) {
+        color = when (visibleDestination) {
             BotDestination.Schedule, BotDestination.Flashnote, BotDestination.Dayima, BotDestination.Subscriptions, BotDestination.Archive -> schedulePalette.backgroundTop
             BotDestination.Trading -> TradingBackground
             BotDestination.Settings, BotDestination.Appearance, BotDestination.Models,
@@ -144,7 +157,7 @@ fun MebotApp(
         },
     ) {
         BotNavigationDrawer(
-            destination = destination,
+            destination = visibleDestination,
             closeRequest = closeDrawerRequest,
             onDestinationSelected = { next ->
                 if (next == BotDestination.Settings &&

@@ -73,6 +73,17 @@ internal data class TradingPosition(
 
 internal data class TradingPositionSnapshot<T>(val positions: List<T>, val openSymbols: Set<String>)
 
+internal enum class TradingAccountKind(val savedId: Int) {
+    PERSONAL(2), LEAD(3);
+
+    val other: TradingAccountKind get() = if (this == PERSONAL) LEAD else PERSONAL
+}
+
+internal data class TradingAccountConfiguration(
+    val active: TradingAccountKind?,
+    val saved: Set<TradingAccountKind>,
+)
+
 internal data class TradingBalancePoint(val time: Long, val balance: BigDecimal)
 
 internal sealed interface MarketUpdate
@@ -124,6 +135,8 @@ internal enum class TradingProblem(val message: String) {
     STORAGE("无法读取或保存本地记录，请重试"),
     INPUT("请输入完整的系统生成 API Key 和 Secret Key"),
     ACCOUNT_REQUIRED("请先在交易设置连接币安账户"),
+    ACCOUNT_KEY_IN_USE("此密钥已用于另一个账户类型，请填写所选账户的专用密钥"),
+    LEAD_READ_ACCESS("币安拒绝核验权限或读取持仓、委托，请核对带单项目密钥、读取权限及 IP 限制"),
     CONTRACT_INPUT("请输入币种代码或 USDT 合约名"),
     CONTRACT_UNAVAILABLE("找不到可交易的 USDT 永续合约"),
     CONTRACT_ALREADY_ADDED("该合约已在列表中"),

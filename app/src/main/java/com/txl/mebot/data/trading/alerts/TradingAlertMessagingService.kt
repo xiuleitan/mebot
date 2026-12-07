@@ -1,7 +1,6 @@
 package com.txl.mebot.data.trading.alerts
 
 import android.content.Context
-import androidx.core.content.ContextCompat
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
@@ -48,22 +47,10 @@ class TradingAlertMessagingService : FirebaseMessagingService() {
         val event = tradingAlertEvent(data, now) ?: return
         val received = app.tradingAlertVisibility.snapshot()
         val notice = persistPush { container.tradingAlerts.claim(event, data["message"]) } ?: return
-        if (!TradingAlertNotifications.canNotify(this)) return
-        val current = app.tradingAlertVisibility.snapshot()
-        if (received.acknowledgedBy(current)) {
-            TradingAlertNotifications.notice(this, notice)
-            return
-        }
-        if (!current.visible && message.priority != RemoteMessage.PRIORITY_HIGH) {
-            TradingAlertNotifications.notice(this, notice)
-            return
-        }
-        try {
-            ContextCompat.startForegroundService(this,
-                TradingAlertRingingService.intent(this, notice, received))
-        } catch (_: RuntimeException) {
-            TradingAlertNotifications.notice(this, notice)
-        }
+        TradingAlertNotifications.deliver(
+            this, notice, received, app.tradingAlertVisibility.snapshot(),
+            allowBackgroundRinging = message.priority == RemoteMessage.PRIORITY_HIGH,
+        )
     }
 
     private fun <T> persistPush(store: suspend () -> T?): T? = runBlocking {
