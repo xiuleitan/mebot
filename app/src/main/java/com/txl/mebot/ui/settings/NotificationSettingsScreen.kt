@@ -3,9 +3,7 @@ package com.txl.mebot.ui.settings
 import android.Manifest
 import android.content.ContentUris
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.provider.CalendarContract
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -57,7 +55,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.core.content.ContextCompat
 import com.txl.mebot.R
 import com.txl.mebot.data.reminders.CalendarRinging
 import java.time.Instant
@@ -71,8 +68,6 @@ fun NotificationSettingsScreen(onBack: () -> Unit, onOpenSchedule: (LocalDate) -
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val colors = settingsColors()
     val state = model?.state?.collectAsStateWithLifecycle()?.value ?: NotificationSettingsState()
-    var requestedNotifications by rememberSaveable { mutableStateOf(false) }
-    val requestNotification = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { model?.refreshPermissions() }
     val calendarPermissions = arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR)
     var requestedCalendar by rememberSaveable { mutableStateOf(false) }
     val requestCalendar = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -182,23 +177,6 @@ fun NotificationSettingsScreen(onBack: () -> Unit, onOpenSchedule: (LocalDate) -
                 state.message?.let { message -> item("message") {
                     Text(message, color = if (state.error) MaterialTheme.colorScheme.error else colors.ink, fontSize = 14.sp, lineHeight = 22.sp)
                 } }
-                if (state.loaded) item("notifications") {
-                    NotificationSection {
-                        Text("交易通知", color = colors.ink, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-                        Text("价格提醒和方程式新闻使用 mebot 的通知权限。",
-                            color = colors.secondary, fontSize = 13.sp, lineHeight = 21.sp)
-                        NotificationPermissionRow("mebot 通知权限", state.notificationsAllowed) {
-                            if (Build.VERSION.SDK_INT >= 33 && !requestedNotifications &&
-                                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                                requestedNotifications = true
-                                requestNotification.launch(Manifest.permission.POST_NOTIFICATIONS)
-                            } else {
-                                openSystemPage(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                                    .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
-                            }
-                        }
-                    }
-                }
                 item("home-reminders") {
                     NotificationSection {
                         Text("首页提醒", color = colors.ink, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
@@ -215,16 +193,5 @@ private fun NotificationSection(content: @Composable androidx.compose.foundation
     Surface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
         color = settingsColors().surface, contentColor = settingsColors().ink) {
         Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
-    }
-}
-
-@Composable
-private fun NotificationPermissionRow(title: String, allowed: Boolean, onEnable: () -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(title, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-            Text(if (allowed) "已允许" else "未开启", color = settingsColors().secondary, fontSize = 13.sp)
-        }
-        if (!allowed) OutlinedButton(onClick = onEnable, modifier = Modifier.heightIn(min = 48.dp)) { Text("去开启") }
     }
 }

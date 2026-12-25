@@ -16,10 +16,18 @@ class HomeBotMentionTest {
             assertTrue(HomeComposerState(input = text, loaded = true).canSend)
         }
     }
-    @Test fun noMentionUnknownNamesAndMentionOnlyCannotBeSent() {
-        for (text in listOf("明天买菜", "@不存在 明天买菜", "@日 明天买菜", " @日程 明天买菜", "@日程", "@日程  \n", ""))
+    @Test fun textWithoutAnExplicitBotCanBeSentAsWritten() {
+        for (text in listOf("明天买菜", "@不存在 明天买菜", " @日程 明天买菜")) {
+            val mention = HomeBotMention.parse(text)
+            assertNull(mention.bot)
+            assertEquals(text, mention.body)
+            assertTrue(HomeComposerState(input = text, loaded = true).canSend)
+        }
+    }
+    @Test fun anEmptyBodyOrABusyComposerCannotSend() {
+        for (text in listOf("@", "@日程", "@日程  \n", "  \n", ""))
             assertFalse(text, HomeComposerState(input = text, loaded = true).canSend)
-        assertFalse(HomeComposerState(input = "@日程 买菜", loaded = true, deciding = true).canSend)
-        assertFalse(HomeComposerState(input = "@日程 买菜", loaded = true, busy = true).canSend)
+        assertFalse(HomeComposerState(input = "买菜", loaded = true, busy = true).canSend)
+        assertFalse(HomeComposerState(input = "买菜", loaded = true, dispatching = true).canSend)
     }
 }

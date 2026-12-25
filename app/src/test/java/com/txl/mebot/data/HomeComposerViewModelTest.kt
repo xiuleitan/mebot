@@ -9,6 +9,7 @@ import androidx.activity.ComponentActivity
 import androidx.core.content.FileProvider
 import androidx.lifecycle.*
 import androidx.test.core.app.ApplicationProvider
+import com.txl.mebot.data.home.HomeBot
 import com.txl.mebot.data.local.*
 import com.txl.mebot.ui.home.HomeComposerViewModel
 import com.txl.mebot.ui.schedule.AttachmentFailure
@@ -47,7 +48,7 @@ class HomeComposerViewModelTest {
         activity = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         model = ViewModelProvider(activity!!.get(), object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST") override fun <T : ViewModel> create(modelClass: Class<T>) =
-                HomeComposerViewModel(app, saved, container.homeComposer) as T
+                HomeComposerViewModel(app, saved, container.homeComposer, container.homeDispatch) as T
         })[HomeComposerViewModel::class.java]
         await { model.state.value.loaded }
     }
@@ -90,6 +91,46 @@ class HomeComposerViewModelTest {
         assertEquals("下周把这些材料整理好", model.state.value.input)
         assertEquals(2, model.state.value.items.size)
         assertTrue(model.state.value.items.last().isImage)
+    }
+    @Test fun anUntaggedMessageGoesStraightToScheduleWithItsAttachments() = runBlocking {
+        assertFalse(model.state.value.canSend)
+        pick(listOf(source("说明.txt", "会议材料".toByteArray()), source("照片.png", image())), false)
+        await { model.state.value.items.size == 2 }
+        assertFalse(model.state.value.canSend)
+        val text = "@同事 明天九点开会"
+        model.changeInput(text)
+        assertTrue(model.state.value.canSend)
+        assertNull(container.homeDispatch.active())
+
+        model.send()
+        model.send()
+        await { !model.state.value.dispatching && model.state.value.activeTask != null }
+        val task = requireNotNull(model.state.value.activeTask)
+        assertEquals(HomeBot.SCHEDULE.id, task.botId)
+        val message = container.database.conversationDao().contextMessages(task.targetId, Long.MAX_VALUE, 10).single()
+        assertEquals(task.messageId, message.id)
+        assertEquals(text, message.content)
+        assertEquals(2, container.database.scheduleMediaDao().attachments(task.targetId).size)
+        assertEquals("", container.homeComposer.read().inputText)
+        assertTrue(container.homeComposer.attachments().isEmpty())
+
+        destroy()
+        create()
+        assertEquals(task, model.state.value.activeTask)
+        model.closeTask()
+        await { model.state.value.activeTask == null }
+        assertTrue(model.state.value.editable)
+        assertFalse(model.state.value.canSend)
+    }
+    @Test fun aManuallyChosenBotStaysSelectedWhenItsBodyIsEdited() = runBlocking {
+        model.chooseBot(HomeBot.FLASHNOTE)
+        assertFalse(model.state.value.canSend)
+        model.changeInput("@闪念 给自己留个想法")
+        assertTrue(model.state.value.canSend)
+        model.send()
+        await { !model.state.value.dispatching && model.state.value.input.isEmpty() }
+        assertEquals("给自己留个想法", container.database.flashnoteDao().notes(FlashnoteStatus.PENDING).single().content)
+        assertNull(model.state.value.activeTask)
     }
     @Test fun recentPhotoSelectionTogglesAndSharedMediaIsProtectedUntilAllOwnersReleaseIt() = runBlocking {
         val uri = source("共享图.png", image())

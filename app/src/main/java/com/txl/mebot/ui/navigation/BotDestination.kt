@@ -7,10 +7,10 @@ enum class BotDestination {
     Dayima,
     Subscriptions,
     Archive,
-    Trading,
+    Trading, // Accept saved navigation state from versions with this page.
     Settings,
     Appearance,
     Models,
     Notifications,
-    TradingSettings,
+    TradingSettings, // Accept saved navigation state from versions with this page.
 }

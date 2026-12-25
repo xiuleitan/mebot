@@ -58,10 +58,10 @@ internal fun HomeComposerWorkspace(model: HomeComposerViewModel?, onNotice: (Str
                 onFocus = focused, onSend = send, label = stringResource(R.string.home_input_label), modifier = fieldModifier)
         },
         primaryButton = { buttonModifier, send ->
-            HomeComposerPrimaryButton(state, buttonModifier, onDecide = { model?.decide() }, onSend = send)
+            HomeComposerPrimaryButton(state.canSend, buttonModifier, onSend = send)
         },
         notices = {
-            state.routeError?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp,
+            state.sendError?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp,
                 modifier = Modifier.padding(start = 8.dp, bottom = 6.dp)) }
             if (state.importingTotal > 0) Text(stringResource(R.string.schedule_attachment_importing,
                 state.importingIndex, state.importingTotal), color = colors.secondary, fontSize = 11.sp,

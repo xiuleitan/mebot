@@ -15,10 +15,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -44,23 +43,29 @@ import com.txl.mebot.ui.settings.ModelSettingsScreen
 import com.txl.mebot.ui.settings.ModelSettingsViewModel
 import com.txl.mebot.ui.settings.NotificationSettingsScreen
 import com.txl.mebot.ui.settings.NotificationSettingsViewModel
-import com.txl.mebot.ui.settings.TradingSettingsScreen
 import com.txl.mebot.ui.settings.settingsColors
 import com.txl.mebot.ui.theme.MebotTheme
 import com.txl.mebot.ui.theme.AppTheme
 import com.txl.mebot.ui.subscriptions.SubscriptionsRoute
 import com.txl.mebot.ui.archive.ArchiveRoute
-import com.txl.mebot.ui.trading.TradingBackground
-import com.txl.mebot.ui.trading.TradingRoute
 import com.txl.mebot.ui.subscriptions.SubscriptionsViewModel
 import java.time.LocalDate
-import kotlinx.coroutines.channels.Channel
 
 private val SettingsSubpages = setOf(
     BotDestination.Appearance,
     BotDestination.Models,
     BotDestination.Notifications,
-    BotDestination.TradingSettings,
+)
+
+private val DestinationSaver = Saver<BotDestination, BotDestination>(
+    save = { it },
+    restore = {
+        when (it) {
+            BotDestination.Trading -> BotDestination.Home
+            BotDestination.TradingSettings -> BotDestination.Settings
+            else -> it
+        }
+    },
 )
 
 @Composable
@@ -86,31 +91,15 @@ fun MebotApp(
     pendingSubscriptionId: String? = null,
     onSubscriptionReminderConsumed: () -> Unit = {},
     appearanceModel: AppearanceViewModel? = null,
-    onTradingSystemBarsChanged: (Boolean) -> Unit = {},
-    tradingIdleIntervalExpired: Boolean = false,
-    onTradingIdleIntervalHandled: () -> Unit = {},
 ) {
     var archiveQuery by rememberSaveable { mutableStateOf<String?>(null) }
-    var destination by rememberSaveable { mutableStateOf(BotDestination.Home) }
-    var settingsParent by rememberSaveable { mutableStateOf(BotDestination.Home) }
+    var destination by rememberSaveable(stateSaver = DestinationSaver) { mutableStateOf(BotDestination.Home) }
+    var settingsParent by rememberSaveable(stateSaver = DestinationSaver) { mutableStateOf(BotDestination.Home) }
     var closeDrawerRequest by rememberSaveable { mutableStateOf(0L) }
-    val tradingBackEvents = remember(destination) { Channel<Unit>(Channel.BUFFERED) }
     val pageStateHolder = rememberSaveableStateHolder()
-    val returnHomeFromTrading = tradingIdleIntervalExpired && destination == BotDestination.Trading
-    val visibleDestination = if (returnHomeFromTrading) BotDestination.Home else destination
-    SideEffect {
-        if (tradingIdleIntervalExpired) {
-            if (destination == BotDestination.Trading) {
-                closeDrawerRequest++
-                destination = BotDestination.Home
-            }
-            onTradingIdleIntervalHandled()
-        }
-        onTradingSystemBarsChanged(visibleDestination == BotDestination.Trading)
-    }
     val schedulePalette = scheduleColors()
     val settingsPalette = settingsColors()
-    val navigation = updateTransition(visibleDestination, label = "bot_page")
+    val navigation = updateTransition(destination, label = "bot_page")
     val returnFromSettings: () -> Unit = { destination = settingsParent }
 
     LaunchedEffect(pendingHomeEvent) {
@@ -134,11 +123,7 @@ fun MebotApp(
         }
     }
 
-    BackHandler(enabled = visibleDestination != BotDestination.Home) {
-        if (destination == BotDestination.Trading) {
-            tradingBackEvents.trySend(Unit)
-            return@BackHandler
-        }
+    BackHandler(enabled = destination != BotDestination.Home) {
         destination = when (destination) {
             in SettingsSubpages -> BotDestination.Settings
             BotDestination.Settings -> settingsParent
@@ -148,16 +133,15 @@ fun MebotApp(
 
     Surface(
         modifier = Modifier.fillMaxSize(),
-        color = when (visibleDestination) {
+        color = when (destination) {
             BotDestination.Schedule, BotDestination.Flashnote, BotDestination.Dayima, BotDestination.Subscriptions, BotDestination.Archive -> schedulePalette.backgroundTop
-            BotDestination.Trading -> TradingBackground
             BotDestination.Settings, BotDestination.Appearance, BotDestination.Models,
             BotDestination.Notifications, BotDestination.TradingSettings -> settingsPalette.backgroundTop
-            BotDestination.Home -> MaterialTheme.colorScheme.background
+            BotDestination.Home, BotDestination.Trading -> MaterialTheme.colorScheme.background
         },
     ) {
         BotNavigationDrawer(
-            destination = visibleDestination,
+            destination = destination,
             closeRequest = closeDrawerRequest,
             onDestinationSelected = { next ->
                 if (next == BotDestination.Settings &&
@@ -177,7 +161,7 @@ fun MebotApp(
                         initialState in SettingsSubpages -> -1
                         targetState == BotDestination.Settings -> 1
                         initialState == BotDestination.Settings -> -1
-                        targetState in setOf(BotDestination.Schedule, BotDestination.Flashnote, BotDestination.Dayima, BotDestination.Subscriptions, BotDestination.Archive, BotDestination.Trading) -> 1
+                        targetState in setOf(BotDestination.Schedule, BotDestination.Flashnote, BotDestination.Dayima, BotDestination.Subscriptions, BotDestination.Archive) -> 1
                         else -> -1
                     }
                     (fadeIn(tween(280)) + slideInHorizontally(tween(320)) { it / 12 * direction })
@@ -202,16 +186,12 @@ fun MebotApp(
                             saveFailed = themeSaveFailed,
                             model = appearanceModel,
                         )
-                        BotDestination.TradingSettings -> TradingSettingsScreen(
-                            onBack = { destination = BotDestination.Settings },
-                        )
-                        BotDestination.Settings -> SettingsScreen(
+                        BotDestination.Settings, BotDestination.TradingSettings -> SettingsScreen(
                             onBack = returnFromSettings,
                             hapticModel = hapticSettings,
                             onAppearanceClick = { destination = BotDestination.Appearance },
                             onModelsClick = { destination = BotDestination.Models },
                             onNotificationsClick = { destination = BotDestination.Notifications },
-                            onTradingClick = { destination = BotDestination.TradingSettings },
                         )
                         BotDestination.Schedule -> ScheduleRoute(
                             model = scheduleModel, editorModel = scheduleEditorModel,
@@ -236,18 +216,13 @@ fun MebotApp(
                             onOpenDrawer = openDrawer,
                             onReturnHome = { destination = BotDestination.Home },
                         )
-                        BotDestination.Trading -> TradingRoute(
-                            backEvents = tradingBackEvents,
-                            onReturnHome = { destination = BotDestination.Home },
-                        )
                         BotDestination.Archive -> ArchiveRoute(
                             pendingSearch = archiveQuery, onSearchConsumed = { archiveQuery = null },
                             onOpenDrawer = openDrawer,
                             onReturnHome = { destination = BotDestination.Home },
                         )
-                        BotDestination.Home -> if (homeModel != null) com.txl.mebot.ui.home.HomeRoute(homeModel,
+                        BotDestination.Home, BotDestination.Trading -> if (homeModel != null) com.txl.mebot.ui.home.HomeRoute(homeModel,
                             onOpenDrawer = openDrawer,
-                            onOpenTrading = { destination = BotDestination.Trading },
                             onSearchArchive = { query -> archiveQuery = query; destination = BotDestination.Archive },
                             scheduleModel = scheduleModel, scheduleEditorModel = scheduleEditorModel, conversationModel = conversationModel, attachmentModel = attachmentModel,
                             flashnoteModel = flashnoteModel, subscriptionsModel = subscriptionsModel, dayimaModel = dayimaModel,
@@ -256,7 +231,6 @@ fun MebotApp(
                             dayimaChatModel = dayimaChatModel,
                             detailsEnabled = !navigation.isRunning && navigation.currentState == BotDestination.Home) else HomeScreen(
                             modifier = Modifier.fillMaxSize(), onOpenDrawer = openDrawer,
-                                onOpenTrading = { destination = BotDestination.Trading },
                         )
                     }
                 }

@@ -1,5 +1,6 @@
 package com.txl.mebot.ui.navigation
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -82,6 +83,8 @@ fun BotNavigationDrawer(
         val isVisible by remember(drawerState) {
             derivedStateOf { drawerState.openFraction() > 0f }
         }
+
+        BackHandler(enabled = destination == BotDestination.Home && !isVisible, onBack = openDrawer)
 
         PredictiveBackHandler(enabled = isVisible) { events ->
             try {
@@ -168,10 +171,6 @@ fun BotNavigationDrawer(
                 },
                 onDayimaClick = {
                     onDestinationSelected(BotDestination.Dayima)
-                    closeDrawer()
-                },
-                onTradingClick = {
-                    onDestinationSelected(BotDestination.Trading)
                     closeDrawer()
                 },
                 onSettingsClick = {

@@ -47,6 +47,7 @@ import com.txl.mebot.data.subscriptions.SubscriptionStorage
         TradingAlertConnection::class, TradingPriceAlert::class, TradingPriceAlertEvent::class,
         TradingPerformanceDayRecord::class,
         TradingNewsRecord::class,
+        TradingChartSyncSettings::class, TradingLineSync::class,
     ], version = 1, exportSchema = false)
 @TypeConverters(ScheduleConverters::class)
 abstract class SubscriptionStorageTestDatabase : MebotDatabase() {

@@ -155,7 +155,6 @@ fun ModelSettingsScreen(onBack: () -> Unit, model: ModelSettingsViewModel?) {
                     if (state.dirty) Text(stringResource(R.string.models_unsaved), color = colors.secondary, fontSize = 12.sp)
                 }
             }
-            item(key = "home_router") { com.txl.mebot.ui.home.HomeRoutingSettingsEntry() }
             item(key = "archive_search") { ArchiveSearchSettingsEntry() }
         }
     }

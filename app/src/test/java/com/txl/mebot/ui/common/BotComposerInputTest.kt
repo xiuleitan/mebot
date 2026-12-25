@@ -14,6 +14,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsOwner
@@ -25,8 +26,8 @@ import androidx.compose.ui.text.TextLayoutResult
 import com.txl.mebot.data.home.HomeBot
 import com.txl.mebot.data.home.HomeBotMention
 import com.txl.mebot.ui.home.HomeBotTextField
-import com.txl.mebot.ui.home.HomeComposerPrimaryButton
 import com.txl.mebot.ui.home.HomeComposerState
+import com.txl.mebot.ui.home.HomeComposerWorkspace
 import com.txl.mebot.R
 import com.txl.mebot.data.local.FlashnoteStatus
 import com.txl.mebot.ui.flashnote.FlashnotePageState
@@ -135,7 +136,7 @@ class BotComposerInputTest {
             described("首页输入").config.getOrNull(SemanticsProperties.EditableText)!!.spanStyles.single().item.color)
     }
 
-    @Test fun inlineMentionBackspaceAndInvalidNamesBlockBothKeyboardAndButtonSending() {
+    @Test fun removingTheInlineMentionRestoresDefaultSending() {
         val input = mutableStateOf("@日程 明天买菜")
         var sends = 0
         show {
@@ -153,16 +154,19 @@ class BotComposerInputTest {
         }
         replace("@日程明天买菜") // 光标在标记后退格，删除了分隔空格。
         assertEquals("明天买菜", input.value)
-        for (text in listOf("明天买菜", "@不存在 明天买菜", "@日程")) {
+        assertNull(described(sendLabel).config.getOrNull(SemanticsProperties.Disabled))
+        tap(sendLabel)
+        assertEquals(1, sends)
+        for (text in listOf("@日程", "   ")) {
             replace(text)
             assertNotNull(described(sendLabel).config.getOrNull(SemanticsProperties.Disabled))
             described("首页输入").config.getOrNull(SemanticsActions.OnImeAction)?.action?.invoke()
             tap(sendLabel)
-            assertEquals(0, sends)
+            assertEquals(1, sends)
         }
     }
 
-    @Test fun automaticInlineInsertionAndChangingBotKeepTheCursorAtTheSameBodyPosition() {
+    @Test fun insertingOrChangingTheBotKeepsTheCursorAtTheSameBodyPosition() {
         val input = mutableStateOf("明天买菜")
         show {
             BotComposerInput(input.value, true, false, false, false, {}, { input.value = it }, {}, {}, "首页输入", false,
@@ -178,52 +182,29 @@ class BotComposerInputTest {
         assertEquals(androidx.compose.ui.text.TextRange(8), described("首页输入").config.getOrNull(SemanticsProperties.TextSelectionRange))
     }
 
-    @Test fun homePrimaryButtonJudgesFirstAndOnlyOffersSendingAfterABotIsSelected() {
-        val state = mutableStateOf(HomeComposerState(loaded = true))
-        var decisions = 0
-        var sends = 0
+    @Test fun homeArrowAndKeyboardSendPlainTextImmediately() {
+        val notices = mutableListOf<String>()
         val sendLabel = controller.get().getString(R.string.send_message)
-        val decideLabel = controller.get().getString(R.string.home_decide_bot)
-        val progressLabel = controller.get().getString(R.string.home_deciding_bot)
-        show {
-            val current = state.value
-            BotComposerInput(current.input, current.editable, current.dispatching, current.canSend,
-                false, {}, {}, {}, { sends++ }, "首页输入", false,
-                inputField = { modifier, focused, send ->
-                    HomeBotTextField(current.input, current.editable, current.dispatching, current.canSend,
-                        { state.value = state.value.copy(input = it) }, {}, focused, send, "首页输入", modifier)
-                },
-                primaryButton = { modifier, send ->
-                    HomeComposerPrimaryButton(current, modifier, onDecide = {
-                        decisions++
-                        state.value = state.value.copy(deciding = true)
-                    }, onSend = send)
-                })
-        }
+        val inputLabel = controller.get().getString(R.string.home_input_label)
+        val previewNotice = controller.get().getString(R.string.home_send_preview)
+        show { HomeComposerWorkspace(model = null, onNotice = { notices.add(it) }, modifier = Modifier) {} }
+
         assertNotNull(described(sendLabel).config.getOrNull(SemanticsProperties.Disabled))
         tap(sendLabel)
-        requireNotNull(described("首页输入").config.getOrNull(SemanticsActions.SetText)?.action).invoke(AnnotatedString("明天买菜"))
-        frames(180)
-        assertNull(described(decideLabel).config.getOrNull(SemanticsProperties.Disabled))
-        assertNotEquals(ImeAction.Send, described("首页输入").config.getOrNull(SemanticsProperties.ImeAction))
-        described("首页输入").config.getOrNull(SemanticsActions.OnImeAction)?.action?.invoke()
-        assertEquals(0, decisions)
-        assertEquals(0, sends)
+        assertTrue(notices.isEmpty())
 
-        tap(decideLabel)
-        frames(180)
-        assertNotNull(described(progressLabel).config.getOrNull(SemanticsProperties.Disabled))
-        tap(progressLabel)
-        assertEquals(1, decisions)
-        assertEquals(0, sends)
-
-        state.value = state.value.copy(input = "@日程 明天买菜", deciding = false)
+        val text = AnnotatedString("明天买菜")
+        requireNotNull(described(inputLabel).config.getOrNull(SemanticsActions.SetText)?.action).invoke(text)
         frames(180)
         assertNull(described(sendLabel).config.getOrNull(SemanticsProperties.Disabled))
-        assertEquals(ImeAction.Send, described("首页输入").config.getOrNull(SemanticsProperties.ImeAction))
+        val field = described(inputLabel)
+        assertEquals(text, field.config.getOrNull(SemanticsProperties.EditableText))
+        assertEquals(ImeAction.Send, field.config.getOrNull(SemanticsProperties.ImeAction))
+
         tap(sendLabel)
-        assertEquals(1, sends)
-        assertEquals(1, decisions)
+        assertEquals(listOf(previewNotice), notices)
+        requireNotNull(described(inputLabel).config.getOrNull(SemanticsActions.OnImeAction)?.action).invoke()
+        assertEquals(listOf(previewNotice, previewNotice), notices)
     }
 
     @Test fun pendingMediaRemoveAndAddHaveIndependentTouchTargetsAndRespectBusyState() {

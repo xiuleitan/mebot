@@ -29,7 +29,7 @@ class HomeDispatchCoordinator(private val context: Context, private val containe
     suspend fun dismiss(id: String) = dao.dismiss(id)
     suspend fun dispatch(bot: HomeBot, source: HomeSendSnapshot): HomeDispatchEntity = withContext(Dispatchers.IO) {
         val mention = HomeBotMention.parse(source.text)
-        require(!mention.hasMention || mention.bot == bot) { "请先选择正确的 @Bot" }
+        require(mention.bot == null || mention.bot == bot) { "请先选择正确的 @Bot" }
         val message = mention.body
         require(message.isNotBlank()) { "请先输入文字" }
         if (bot == HomeBot.SUBSCRIPTIONS) require(message.length <= 5_000 && source.attachments.size <= 4) { "订阅每次最多发送5000字和4张图片" }

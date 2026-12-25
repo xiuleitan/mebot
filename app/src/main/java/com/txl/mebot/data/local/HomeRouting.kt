@@ -1,8 +1,8 @@
 package com.txl.mebot.data.local
 
 import androidx.room.*
-import kotlinx.coroutines.flow.Flow
 
+/** 兼容旧版本数据库的配置记录。 */
 @Entity(tableName = "home_routing_settings")
 data class HomeRoutingSettingsEntity(@PrimaryKey val id: Int = 1, val endpoint: String = "", val revision: Long = 0)
 
@@ -17,11 +17,6 @@ data class HomeDispatchEntity(
 
 @Dao
 interface HomeRoutingDao {
-    @Query("SELECT * FROM home_routing_settings WHERE id=1") suspend fun settings(): HomeRoutingSettingsEntity?
-    @Query("SELECT * FROM home_routing_settings WHERE id=1") fun observeSettings(): Flow<HomeRoutingSettingsEntity?>
-    @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertSettings(settings: HomeRoutingSettingsEntity)
-    @Query("UPDATE home_routing_settings SET endpoint=:endpoint, revision=revision+1 WHERE id=1 AND revision=:revision")
-    suspend fun saveSettings(endpoint: String, revision: Long): Int
     @Query("SELECT * FROM home_dispatches WHERE snapshotKey=:key") suspend fun dispatch(key: String): HomeDispatchEntity?
     @Query("SELECT * FROM home_dispatches WHERE id=:id") suspend fun dispatchById(id: String): HomeDispatchEntity?
     @Query("SELECT * FROM home_dispatches WHERE handedOff=1 AND dismissed=0 ORDER BY createdAt DESC, id DESC LIMIT 1")

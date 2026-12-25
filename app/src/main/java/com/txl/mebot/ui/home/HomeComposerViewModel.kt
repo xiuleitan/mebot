@@ -27,35 +27,29 @@ data class HomeComposerState(
     val importingIndex: Int = 0, val importingTotal: Int = 0,
     val loadFailed: Boolean = false, val saveFailed: Boolean = false,
     val failure: AttachmentFailure? = null, val notice: String? = null,
-    val deciding: Boolean = false, val routeError: String? = null,
+    val sendError: String? = null,
     val dispatching: Boolean = false, val activeTask: HomeDispatchEntity? = null,
 ) {
     val editable: Boolean get() = loaded && !loadFailed && !dispatching && activeTask == null
     val mention: HomeBotMention get() = HomeBotMention.parse(input)
-    val selectedBot: HomeBot? get() = mention.bot
-    private val canAct: Boolean get() = editable && !busy && !deciding && mention.body.isNotBlank()
-    val canDecide: Boolean get() = canAct && selectedBot == null
-    val canSend: Boolean get() = canAct && selectedBot != null
+    val canSend: Boolean get() = editable && !busy && mention.body.isNotBlank()
 }
 
 /** 首页拥有自己的输入草稿；选择器不借用日程会话，也不执行 Bot 业务。 */
 class HomeComposerViewModel internal constructor(app: Application, private val saved: SavedStateHandle,
-    private val repository: HomeComposerRepository, private val router: HomeTextRouter? = null,
-    private val dispatcher: HomeDispatchCoordinator? = null) : AndroidViewModel(app) {
-    constructor(app: Application, saved: SavedStateHandle) : this(app, saved, (app as MebotApplication).container.homeComposer,
-        app.container.homeTextRouter, app.container.homeDispatch)
+    private val repository: HomeComposerRepository, private val dispatcher: HomeDispatchCoordinator) : AndroidViewModel(app) {
+    constructor(app: Application, saved: SavedStateHandle) : this(
+        app, saved, (app as MebotApplication).container.homeComposer, app.container.homeDispatch,
+    )
     private val mutable = MutableStateFlow(HomeComposerState())
     val state = mutable.asStateFlow()
     private val writes = Mutex()
     private var draftSave: Job? = null
     private var observation: Job? = null
     private var storedText = ""
-    private var decision: Job? = null
-    private var decisionGeneration = 0L
     init { load() }
     private fun load() {
         observation?.cancel()
-        cancelDecision()
         observation = viewModelScope.launch {
             try {
                 val draft = repository.read()
@@ -67,9 +61,9 @@ class HomeComposerViewModel internal constructor(app: Application, private val s
                 val input = restored ?: draft.inputText
                 val migratedInput = if (manual != null && !HomeBotMention.parse(input).hasMention)
                     HomeBotMention.parse(input).withBot(manual) else input
-                val active = dispatcher?.active()
+                val active = dispatcher.active()
                 mutable.update { it.copy(input = migratedInput, revision = draft.revision,
-                    loaded = false, loadFailed = false, deciding = false, routeError = null, activeTask = active) }
+                    loaded = false, loadFailed = false, sendError = null, activeTask = active) }
                 if (migratedInput != input) updateDraft(migratedInput)
                 repository.observeAttachments().collect { items ->
                     val first = !mutable.value.loaded
@@ -82,15 +76,7 @@ class HomeComposerViewModel internal constructor(app: Application, private val s
     }
     fun changeInput(text: String) {
         if (!state.value.editable || text == state.value.input) return
-        val before = state.value.mention
-        val after = HomeBotMention.parse(text)
-        cancelDecision()
-        // 沿用的标记只对应旧正文。显式换成另一个标记仍是一次手动选择。
-        val input = if (before.bot != null && before.bot == after.bot && before.body != after.body) {
-            // 使用现有空标记语法保留正文开头的 @，避免把它解释成已选的 Bot。
-            if (after.body.startsWith('@')) "@ ${after.body}" else after.body
-        } else text
-        updateDraft(input)
+        updateDraft(text)
         draftSave?.cancel()
         draftSave = viewModelScope.launch { delay(180); writes.withLock { flushInput() } }
     }
@@ -100,7 +86,7 @@ class HomeComposerViewModel internal constructor(app: Application, private val s
         saved[REVISION] = state.value.revision
         saved.remove<String>(BOT)
         saved.remove<Long>(BOT_REVISION)
-        mutable.update { it.copy(input = text, deciding = false, routeError = null) }
+        mutable.update { it.copy(input = text, sendError = null) }
     }
     fun savePendingInput(): Job {
         draftSave?.cancel()
@@ -204,49 +190,16 @@ class HomeComposerViewModel internal constructor(app: Application, private val s
     fun report(failure: AttachmentFailure) { mutable.update { it.copy(failure = failure) } }
     fun chooseBot(bot: HomeBot) {
         if (!state.value.editable) return
-        cancelDecision()
         updateDraft(state.value.mention.withBot(bot))
         savePendingInput()
     }
 
-    private fun cancelDecision() {
-        decisionGeneration++
-        decision?.cancel()
-        decision = null
-    }
-
-    fun decide() {
-        val before = state.value
-        val client = router ?: return
-        if (!before.canDecide) return
-        val generation = ++decisionGeneration
-        val text = before.mention.body
-        mutable.update { it.copy(deciding = true, routeError = null) }
-        decision = viewModelScope.launch {
-            try {
-                val bot = client.choose(text)
-                val current = state.value
-                if (decisionGeneration == generation && current.editable && current.mention.body == text) {
-                    updateDraft(current.mention.withBot(bot))
-                    savePendingInput()
-                }
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) {
-                if (decisionGeneration == generation) mutable.update {
-                    it.copy(routeError = (error as? HomeRouteFailure)?.userMessage ?: "暂时无法判断，可手动输入 @Bot")
-                }
-            } finally {
-                if (decisionGeneration == generation) mutable.update { it.copy(deciding = false) }
-            }
-        }
-    }
     fun send() {
         val before = state.value
-        val bot = before.selectedBot ?: return
-        if (!before.canSend || dispatcher == null) return
-        cancelDecision()
+        if (!before.canSend) return
+        val bot = before.mention.bot ?: HomeBot.SCHEDULE
         draftSave?.cancel()
-        mutable.update { it.copy(dispatching = true, failure = null, routeError = null) }
+        mutable.update { it.copy(dispatching = true, failure = null, sendError = null) }
         viewModelScope.launch { writes.withLock {
             try {
                 if (!flushInput()) return@withLock
@@ -256,17 +209,16 @@ class HomeComposerViewModel internal constructor(app: Application, private val s
                 storedText = draft.inputText
                 saved.remove<String>(INPUT); saved.remove<Long>(REVISION); saved.remove<String>(BOT); saved.remove<Long>(BOT_REVISION)
                 mutable.update { it.copy(input = draft.inputText, revision = draft.revision, items = emptyList(),
-                    deciding = false,
                     activeTask = ticket.takeUnless { record -> record.dismissed }, notice = if (bot == HomeBot.FLASHNOTE) "已保存闪念" else null) }
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) { mutable.update { it.copy(routeError = error.message?.takeIf { msg -> msg.length < 130 } ?: "发送未成功，文字和附件已保留，请重试") } }
+            catch (error: Exception) { mutable.update { it.copy(sendError = error.message?.takeIf { msg -> msg.length < 130 } ?: "发送未成功，文字和附件已保留，请重试") } }
             finally { mutable.update { it.copy(dispatching = false) } }
         } }
     }
     fun closeTask() {
         val ticket = state.value.activeTask ?: return
         viewModelScope.launch {
-            try { dispatcher?.dismiss(ticket.id); mutable.update { if (it.activeTask?.id == ticket.id) it.copy(activeTask = null) else it } }
+            try { dispatcher.dismiss(ticket.id); mutable.update { if (it.activeTask?.id == ticket.id) it.copy(activeTask = null) else it } }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { mutable.update { it.copy(notice = "会话暂未关闭，请重试") } }
         }

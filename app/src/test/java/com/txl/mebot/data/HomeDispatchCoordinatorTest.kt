@@ -73,14 +73,13 @@ class HomeDispatchCoordinatorTest {
             assertNull(dispatcher.active())
         }
     }
-    @Test fun invalidOrMismatchedMentionCannotDispatchOrLoseItsDraftAndAttachments() = runBlocking {
-        for (text in listOf("@不存在 明天买菜", "@闪念 明天买菜")) {
-            val source = input(text)
-            assertTrue(runCatching { dispatcher.dispatch(HomeBot.SCHEDULE, source) }.isFailure)
-            assertEquals(text, container.homeComposer.read().inputText)
-            assertEquals(source.attachments, container.homeComposer.attachments())
-            assertEquals(0, count("home_dispatches")); assertEquals(0, count("schedule_messages"))
-        }
+    @Test fun aMismatchedExplicitBotKeepsTheDraftAndAttachments() = runBlocking {
+        val source = input("@闪念 明天买菜")
+        assertTrue(runCatching { dispatcher.dispatch(HomeBot.SCHEDULE, source) }.isFailure)
+        assertEquals(source.text, container.homeComposer.read().inputText)
+        assertEquals(source.attachments, container.homeComposer.attachments())
+        assertEquals(0, count("home_dispatches"))
+        assertEquals(0, count("schedule_messages"))
     }
     @Test fun existingBotDraftsArePreservedWhenHomeCreatesItsOwnTask() = runBlocking {
         val schedule = container.conversations.openCreation().let { container.conversations.saveInput(it.sessionId, "日程中未发的文字", it.revision) }

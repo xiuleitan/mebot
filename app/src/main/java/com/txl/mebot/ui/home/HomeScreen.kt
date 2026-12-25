@@ -27,7 +27,6 @@ import kotlinx.coroutines.launch
 fun HomeScreen(
     modifier: Modifier = Modifier,
     onOpenDrawer: () -> Unit = {},
-    onOpenTrading: () -> Unit = {},
     today: LocalDate = LocalDate.now(),
     state: HomePageState? = null,
     onSearchArchive: (String) -> Unit = {},
@@ -65,11 +64,7 @@ fun HomeScreen(
         composer(Modifier.align(Alignment.TopCenter).widthIn(max = 720.dp).fillMaxSize(), ::notice) { bottomPadding ->
             Box(Modifier.fillMaxSize()) {
                 Column(Modifier.fillMaxSize()) {
-                    HomeTopBar(query, { query = it }, search, onOpenDrawer) {
-                        focus.clearFocus()
-                        keyboard?.hide()
-                        onOpenTrading()
-                    }
+                    HomeTopBar(query, { query = it }, search, onOpenDrawer)
                     if (state?.error != null) TextButton(onRetry, Modifier.fillMaxWidth()) { Text(state.error) }
                     if (state?.loading == true) LinearProgressIndicator(Modifier.fillMaxWidth())
                     HomeTimeline(
@@ -96,7 +91,7 @@ fun HomeScreen(
 @Composable
 private fun HomeTopBar(
     query: String, onQuery: (String) -> Unit, onSearch: () -> Unit,
-    onOpenDrawer: () -> Unit, onOpenTrading: () -> Unit,
+    onOpenDrawer: () -> Unit,
 ) {
     val colors = scheduleColors()
     val searchLabel = stringResource(R.string.home_search_label)
@@ -107,6 +102,5 @@ private fun HomeTopBar(
             fieldModifier = Modifier.testTag("home_search"), searchLabel = searchLabel,
             placeholder = stringResource(R.string.home_search_hint), searchAction = stringResource(R.string.home_search),
             clearAction = stringResource(R.string.home_clear_search))
-        BotNavigationButton(R.drawable.ic_trading, R.string.trading_title, colors.surface, colors.ink, onOpenTrading)
     }
 }

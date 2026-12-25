@@ -12,7 +12,6 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -31,24 +30,11 @@ import com.txl.mebot.ui.dayima.DayimaChatViewModel
 import com.txl.mebot.ui.subscriptions.SubscriptionsViewModel
 import com.txl.mebot.ui.theme.AppTheme
 import com.txl.mebot.ui.theme.MebotTheme
-import com.txl.mebot.ui.trading.TradingIdleReturnPreferences
 
 class MainActivity : ComponentActivity() {
     private var pendingHomeEvent by mutableStateOf<String?>(null)
     private var pendingReminderId by mutableStateOf<String?>(null)
     private var pendingSubscriptionId by mutableStateOf<String?>(null)
-    private val tradingIdleReturn by lazy { TradingIdleReturnPreferences(this) }
-    private var tradingIdleIntervalExpired by mutableStateOf(false)
-
-    override fun onStart() {
-        tradingIdleIntervalExpired = tradingIdleReturn.consumeExpiredInterval()
-        super.onStart()
-    }
-
-    override fun onStop() {
-        tradingIdleReturn.recordBackground()
-        super.onStop()
-    }
 
     override fun onResume() {
         super.onResume()
@@ -97,8 +83,7 @@ class MainActivity : ComponentActivity() {
             val state by appearance.state.collectAsStateWithLifecycle()
             val hapticState by haptics.state.collectAsStateWithLifecycle()
             val theme = state.theme ?: AppTheme.defaultFor(isSystemInDarkTheme())
-            var tradingSystemBars by remember { mutableStateOf(false) }
-            val useDarkBars = theme.isDark || tradingSystemBars
+            val useDarkBars = theme.isDark
             SideEffect {
                 enableEdgeToEdge(
                     statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { useDarkBars },
@@ -113,9 +98,6 @@ class MainActivity : ComponentActivity() {
                             onHomeEventConsumed = { pendingHomeEvent = null; intent.removeExtra(RetiredReminderNotifications.EXTRA_DAYIMA_EVENT) },
                             onThemeSelected = appearance::selectTheme, themeSaveFailed = state.saveFailed,
                             appearanceModel = appearance,
-                            onTradingSystemBarsChanged = { tradingSystemBars = it },
-                            tradingIdleIntervalExpired = tradingIdleIntervalExpired,
-                            onTradingIdleIntervalHandled = { tradingIdleIntervalExpired = false },
                             conversationModel = conversations,
                             scheduleModel = schedules, scheduleEditorModel = scheduleEditor,
                             flashnoteModel = flashnotes,

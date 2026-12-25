@@ -35,6 +35,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.txl.mebot.ui.MebotApp
 import com.txl.mebot.ui.flashnote.FlashnoteCard
 import com.txl.mebot.ui.flashnote.FlashnoteEntry
 import com.txl.mebot.ui.schedule.ScheduleCard
@@ -55,6 +56,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.AnnotatedString
 import com.txl.mebot.R
+import com.txl.mebot.ui.settings.SettingsScreen
 import com.txl.mebot.data.local.MediaSource
 import com.txl.mebot.data.local.ScheduleDisplayRecord
 import com.txl.mebot.data.local.ScheduleOccurrenceEntity
@@ -90,6 +92,35 @@ class HomeScreenTest {
         ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
     }
     @After fun resetFrames() { ShadowChoreographer.setPaused(false) }
+
+    @Test fun systemBackOpensAndClosesTheHomeDrawer() = withHome(content = { MebotApp() }) { home ->
+        assertFalse(home.hasPane(R.string.sidebar))
+        home.pressBack(); home.frames(500)
+        assertTrue(home.hasPane(R.string.sidebar))
+        home.pressBack(); home.frames(500)
+        assertFalse(home.hasPane(R.string.sidebar))
+        assertTrue(home.hasTag("home_search"))
+
+        home.click(home.description(home.decor.context.getString(R.string.open_sidebar))); home.frames(500)
+        home.click(home.description(home.decor.context.getString(R.string.open_settings))); home.frames(500)
+        assertTrue(home.hasPane(R.string.settings_title))
+        home.pressBack(); home.frames(500)
+        assertTrue(home.hasTag("home_search"))
+        assertFalse(home.hasPane(R.string.sidebar))
+    }
+
+    @Test fun systemBackDismissesHomeMediaPanelBeforeOpeningTheDrawer() = withHome(content = { MebotApp() }) { home ->
+        val addMedia = home.decor.context.getString(R.string.schedule_add_media)
+        val closePanel = home.decor.context.getString(R.string.close_panel)
+        home.click(home.description(addMedia)); home.frames(500)
+        assertNotNull(home.description(closePanel))
+
+        home.pressBack(); home.frames(500)
+        assertFalse(home.hasPane(R.string.sidebar))
+        assertNotNull(home.description(addMedia))
+        home.pressBack(); home.frames(500)
+        assertTrue(home.hasPane(R.string.sidebar))
+    }
 
     @Test fun appearanceKeepsBothBaseThemesSelectableAndAppliesPinkTheme() {
         val selected = mutableStateOf(AppTheme.BasicLight)
@@ -174,21 +205,21 @@ class HomeScreenTest {
         assertEquals("已隐藏明天和已完成事项", home.tag("home_completed_visibility").config.getOrNull(SemanticsProperties.StateDescription))
     }
 
-    @Test fun theButtonToTheRightOfSearchOpensTrading() {
-        var tradingOpens = 0
-        var drawerOpens = 0
-        withHome(content = {
-            HomeScreen(
-                today = LocalDate.of(2026, 10, 30),
-                onOpenDrawer = { drawerOpens++ },
-                onOpenTrading = { tradingOpens++ },
-            )
-        }) { home ->
-            val trading = home.description("交易系统")
-            assertTrue(home.tag("home_search_container").boundsInWindow.right < trading.boundsInWindow.left)
-            home.click(trading)
-            assertEquals(1, tradingOpens)
-            assertEquals(0, drawerOpens)
+    @Test fun homeAndSettingsNoLongerOfferTrading() {
+        withHome { home ->
+            assertTrue(home.tag("home_search_container").boundsInWindow.width > 0)
+            assertFalse(home.nodes().any {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("交易系统") == true
+            })
+        }
+        withHome(content = { SettingsScreen(onBack = {}) }) { settings ->
+            val labels = settings.nodes().flatMap { node ->
+                node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
+            }
+            for (title in listOf(R.string.settings_notifications_title, R.string.settings_appearance_title, R.string.settings_models_title)) {
+                assertTrue(settings.decor.context.getString(title) in labels)
+            }
+            assertFalse(labels.any { it.contains("交易") })
         }
     }
 
@@ -989,9 +1020,11 @@ class HomeScreenTest {
         fun hasUnmergedTag(tag: String) = nodes(decor, true).any { it.config.getOrNull(SemanticsProperties.TestTag) == tag }
         fun tag(tag: String) = requireNotNull(nodes().firstOrNull { it.config.getOrNull(SemanticsProperties.TestTag) == tag }) { "Missing $tag" }
         fun hasTag(tag: String) = nodes().any { it.config.getOrNull(SemanticsProperties.TestTag) == tag }
+        fun hasPane(title: Int) = nodes().any { it.config.getOrNull(SemanticsProperties.PaneTitle) == decor.context.getString(title) }
         fun input() = description("首页需求输入")
         fun description(text: String) = nodes().first { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(text) == true }
         fun click(node: SemanticsNode) { assertTrue(requireNotNull(node.config.getOrNull(SemanticsActions.OnClick)?.action).invoke()) }
+        fun pressBack() = controller.get().onBackPressedDispatcher.onBackPressed()
         fun frames(milliseconds: Long) {
             repeat(((milliseconds + 15) / 16).toInt()) {
                 Snapshot.sendApplyNotifications()

@@ -1,22 +1,10 @@
-import com.google.gms.googleservices.GoogleServicesPlugin.GoogleServicesPluginConfig
-import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
-import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.ksp)
-    alias(libs.plugins.google.services) apply false
-}
-
-if (file("google-services.json").isFile || file("src/debug/google-services.json").isFile ||
-    file("src/release/google-services.json").isFile) {
-    apply(plugin = "com.google.gms.google-services")
-    extensions.configure<GoogleServicesPluginConfig> {
-        missingGoogleServicesStrategy = MissingGoogleServicesStrategy.IGNORE
-    }
 }
 
 android {
@@ -27,20 +15,12 @@ android {
         applicationId = "com.txl.mebot"
         minSdk = 26
         targetSdk = 36
-        versionCode = 105
-        versionName = "0.21.26"
-        val localConfig = Properties().apply {
-            rootProject.file("local.properties").takeIf { it.isFile }?.inputStream()?.use { load(it) }
-        }
-        val decisionEndpoint = localConfig.getProperty("mebot.decisionEndpoint", "").replace("\\", "\\\\").replace("\"", "\\\"")
-        buildConfigField("String", "DEFAULT_DECISION_ENDPOINT", "\"$decisionEndpoint\"")
-        val probeEndpoint = localConfig.getProperty("mebot.probeEndpoint", "").replace("\\", "\\\\").replace("\"", "\\\"")
-        buildConfigField("String", "DEFAULT_PROBE_ENDPOINT", "\"$probeEndpoint\"")
+        versionCode = 107
+        versionName = "0.21.28"
     }
 
     buildFeatures {
         compose = true
-        buildConfig = true
     }
 
     compileOptions {
@@ -65,7 +45,6 @@ kotlin {
 
 dependencies {
     implementation(libs.okhttp)
-    implementation(libs.firebase.messaging)
     implementation(libs.androidx.core)
     implementation(libs.androidx.exifinterface)
     implementation(libs.androidx.work.runtime)

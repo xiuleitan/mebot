@@ -53,7 +53,6 @@ fun BotDrawer(
     onSubscriptionsClick: () -> Unit = {},
     onArchiveClick: () -> Unit = {},
     onSettingsClick: () -> Unit = {},
-    onTradingClick: () -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     ModalDrawerSheet(
@@ -103,10 +102,6 @@ fun BotDrawer(
         DrawerBotCard(
             icon = R.drawable.ic_archive, title = R.string.archive_title,
             isSelected = destination == BotDestination.Archive, onClick = onArchiveClick,
-        )
-        DrawerBotCard(
-            icon = R.drawable.ic_trading, title = R.string.trading_title,
-            isSelected = destination == BotDestination.Trading, onClick = onTradingClick,
         )
     }
 }

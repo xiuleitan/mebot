@@ -73,7 +73,6 @@ fun SettingsScreen(
     onModelsClick: () -> Unit = {},
     onNotificationsClick: () -> Unit = {},
     hapticModel: HapticSettingsViewModel? = null,
-    onTradingClick: () -> Unit = {},
 ) {
     val colors = settingsColors()
     val title = stringResource(R.string.settings_title)
@@ -92,9 +91,6 @@ fun SettingsScreen(
         SettingsItem(
             R.string.settings_models_title, stringResource(R.string.settings_models_description),
             R.drawable.ic_settings_models, Color(0xFF328B83), onModelsClick,
-        ),
-        SettingsItem(
-            R.string.trading_title, null, R.drawable.ic_trading, Color(0xFF3D8DC9), onTradingClick,
         ),
     )
 

@@ -47,7 +47,7 @@ internal fun atomicHomeMentionEdit(before: TextFieldValue, after: TextFieldValue
     return after
 }
 
-/** 自动插入／更换 @Bot 时，光标和中文组合输入继续跟随原正文。 */
+/** 插入或更换 @Bot 时，光标和中文组合输入继续跟随原正文。 */
 internal fun homeMentionExternalValue(before: TextFieldValue, text: String): TextFieldValue {
     if (before.text == text) return before
     val old = HomeBotMention.parse(before.text)

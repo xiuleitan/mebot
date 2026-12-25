@@ -13,7 +13,7 @@ import com.txl.mebot.ui.subscriptions.*
 import kotlinx.coroutines.*
 import java.time.LocalDate
 
-/** 直接承载原 Bot 的输入和聊天组件；决策模型不参与已交接任务的后续对话。 */
+/** 交接后在首页显示对应 Bot 的输入和聊天组件。 */
 @Composable
 internal fun HomeRoutedComposer(home: HomeComposerViewModel?, schedule: ScheduleConversationViewModel?,
     media: ScheduleAttachmentsViewModel?, dayima: DayimaChatViewModel?, subscriptions: SubscriptionsViewModel?,

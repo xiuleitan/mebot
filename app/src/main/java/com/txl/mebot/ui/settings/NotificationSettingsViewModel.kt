@@ -1,7 +1,6 @@
 package com.txl.mebot.ui.settings
 
 import android.app.Application
-import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.txl.mebot.MebotApplication
@@ -20,7 +19,6 @@ import kotlinx.coroutines.withContext
 data class NotificationSettingsState(
     val loaded: Boolean = false,
     val busy: Boolean = false,
-    val notificationsAllowed: Boolean = false,
     val calendarAccess: Boolean = false,
     val engine: ReminderEngineState = ReminderEngineState(),
     val test: ReminderTestSchedule? = null,
@@ -47,12 +45,8 @@ class NotificationSettingsViewModel(application: Application) : AndroidViewModel
     fun refreshPermissions() {
         permissionsJob?.cancel()
         permissionsJob = viewModelScope.launch {
-            val (notificationsAllowed, calendarAccess) = withContext(Dispatchers.IO) {
-                NotificationManagerCompat.from(getApplication()).areNotificationsEnabled() to container.scheduleCalendar.hasAccess()
-            }
-            mutableState.update {
-                it.copy(loaded = true, notificationsAllowed = notificationsAllowed, calendarAccess = calendarAccess)
-            }
+            val calendarAccess = withContext(Dispatchers.IO) { container.scheduleCalendar.hasAccess() }
+            mutableState.update { it.copy(loaded = true, calendarAccess = calendarAccess) }
             container.refreshReminders()
         }
     }

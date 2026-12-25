@@ -7,7 +7,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.net.toUri
 
-/** 撤销旧版个人提醒。交易与新闻有各自的渠道及闹钟。 */
+/** 清理旧版本登记的已停用通知和闹钟。 */
 internal class RetiredReminderNotifications(context: Context) {
     private val app = context.applicationContext
     private val notifications = app.getSystemService(NotificationManager::class.java)
@@ -35,7 +35,10 @@ internal class RetiredReminderNotifications(context: Context) {
     }
 
     companion object {
-        private val channels = setOf("dayima_reminders_v1", "schedule_ringing_v1", "subscription_reminders_v1")
+        private val channels = setOf(
+            "dayima_reminders_v1", "schedule_ringing_v1", "subscription_reminders_v1",
+            "trading_price_alerts", "trading_news", "trading_news_chime", "trading_move_stop_alarm",
+        )
         const val EXTRA_DAYIMA_EVENT = "dayima_reminder_event"
         const val EXTRA_SUBSCRIPTION = "subscription_reminder_id"
     }

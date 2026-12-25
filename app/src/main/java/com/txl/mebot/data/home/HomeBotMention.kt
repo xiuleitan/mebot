@@ -10,8 +10,9 @@ data class HomeBotMention(val bot: HomeBot?, val tokenEnd: Int, val bodyStart: I
         fun parse(text: String): HomeBotMention {
             if (!text.startsWith('@')) return HomeBotMention(null, 0, 0, text)
             val end = text.indexOfFirst { it.isWhitespace() }.let { if (it < 0) text.length else it }
-            val start = if (end < text.length) end + 1 else end
             val bot = HomeBot.entries.firstOrNull { text.substring(1, end) == it.label }
+            if (bot == null && end != 1) return HomeBotMention(null, 0, 0, text)
+            val start = if (end < text.length) end + 1 else end
             return HomeBotMention(bot, end, start, text.substring(start))
         }
     }

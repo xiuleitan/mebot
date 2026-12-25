@@ -16,7 +16,7 @@ import com.txl.mebot.ui.subscriptions.SubscriptionsRoute
 import com.txl.mebot.ui.subscriptions.SubscriptionsViewModel
 
 @Composable
-fun HomeRoute(model: HomeViewModel, onOpenDrawer: () -> Unit, onOpenTrading: () -> Unit, onSearchArchive: (String) -> Unit,
+fun HomeRoute(model: HomeViewModel, onOpenDrawer: () -> Unit, onSearchArchive: (String) -> Unit,
     scheduleModel: ScheduleViewModel?, conversationModel: ScheduleConversationViewModel?,
     attachmentModel: ScheduleAttachmentsViewModel?, flashnoteModel: FlashnoteViewModel?,
     subscriptionsModel: SubscriptionsViewModel?, dayimaModel: DayimaViewModel?, detailsEnabled: Boolean = true,
@@ -34,7 +34,7 @@ fun HomeRoute(model: HomeViewModel, onOpenDrawer: () -> Unit, onOpenTrading: () 
         onDispose { lifecycle.removeObserver(observer); model.visible(false); model.close() }
     }
     val reflection = reflectionModel?.state?.collectAsStateWithLifecycle()?.value
-    HomeScreen(onOpenDrawer = onOpenDrawer, onOpenTrading = onOpenTrading, today = state.today, state = state,
+    HomeScreen(onOpenDrawer = onOpenDrawer, today = state.today, state = state,
         onSearchArchive = onSearchArchive,
         onOpenCard = model::open, onSelectNote = model::selectNote, onPinNote = model::pinNote, onMore = model::more,
         onRetry = model::refresh, onNoticeConsumed = model::dismissNotice,
